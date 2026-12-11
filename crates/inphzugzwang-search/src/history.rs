@@ -47,14 +47,18 @@ fn gravity(entry: &mut i16, bonus: i32, limit: i32) {
     *entry = (value + bonus - value * bonus.abs() / limit) as i16;
 }
 
-/// The four structure corrections kept per slot and side.
+/// The structure corrections kept per slot and side. The pawn structure has one entry
+/// with queens on the board and one without.
 #[derive(Clone, Copy)]
 pub(super) enum Correction {
     Pawn = 0,
     Minor = 1,
     WhiteNonPawn = 2,
     BlackNonPawn = 3,
+    PawnWithQueens = 4,
 }
+
+const CORRECTION_KINDS: usize = 5;
 
 pub(super) struct Histories {
     main: Box<[i16]>,
@@ -62,7 +66,7 @@ pub(super) struct Histories {
     capture: Box<[i16]>,
     continuation: Box<[i16]>,
     pawn: Box<[i16]>,
-    correction: Box<[[[i16; 4]; 2]]>,
+    correction: Box<[[[i16; CORRECTION_KINDS]; 2]]>,
     continuation_correction: Box<[i16]>,
     tt_move: i16,
 }
@@ -75,7 +79,7 @@ impl Histories {
             capture: vec![-742; PIECE_SQUARES * 8].into_boxed_slice(),
             continuation: vec![-586; CONTINUATION_TABLES * PIECE_SQUARES].into_boxed_slice(),
             pawn: vec![-1338; PAWN_SLOTS * PIECE_SQUARES].into_boxed_slice(),
-            correction: vec![[[-5; 4]; 2]; CORRECTION_SLOTS].into_boxed_slice(),
+            correction: vec![[[-5; CORRECTION_KINDS]; 2]; CORRECTION_SLOTS].into_boxed_slice(),
             continuation_correction: vec![5; (PIECE_SQUARES + 1) * PIECE_SQUARES]
                 .into_boxed_slice(),
             tt_move: 0,

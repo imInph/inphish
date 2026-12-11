@@ -775,6 +775,18 @@ fn value_from_tt(value: i32, ply: usize, rule50: i32) -> i32 {
 }
 
 /// Knights, bishops, rooks and queens of one side at Stockfish's piece values.
+/// The pawn-structure correction in use: structures are judged apart with and without
+/// queens on the board.
+fn pawn_correction(position: &Position) -> Correction {
+    let queens = position.pieces(Color::White, PieceType::Queen)
+        | position.pieces(Color::Black, PieceType::Queen);
+    if queens.0 == 0 {
+        Correction::Pawn
+    } else {
+        Correction::PawnWithQueens
+    }
+}
+
 fn non_pawn_material(position: &Position, color: Color) -> i32 {
     [
         PieceType::Knight,
@@ -1075,7 +1087,7 @@ impl<'a> Worker<'a> {
         let histories = &self.memory.histories;
         let position = &self.position;
         let [white, black] = position.non_pawn_keys();
-        let pawn = histories.correction(Correction::Pawn, position.pawn_key(), side);
+        let pawn = histories.correction(pawn_correction(position), position.pawn_key(), side);
         let minor = histories.correction(Correction::Minor, position.minor_key(), side);
         let white = histories.correction(Correction::WhiteNonPawn, white, side);
         let black = histories.correction(Correction::BlackNonPawn, black, side);
@@ -1096,6 +1108,7 @@ impl<'a> Worker<'a> {
         let side = self.position.side_to_move().index();
         let [white, black] = self.position.non_pawn_keys();
         let (pawn_key, minor_key) = (self.position.pawn_key(), self.position.minor_key());
+        let pawn_kind = pawn_correction(&self.position);
         let previous = self.previous_square(ply);
         let rows = (
             self.at(ply, 2).correction_row,
@@ -1103,7 +1116,7 @@ impl<'a> Worker<'a> {
             self.at(ply, 6).correction_row,
         );
         let histories = &mut self.memory.histories;
-        histories.update_correction(Correction::Pawn, pawn_key, side, bonus);
+        histories.update_correction(pawn_kind, pawn_key, side, bonus);
         histories.update_correction(Correction::Minor, minor_key, side, bonus * 150 / 128);
         histories.update_correction(Correction::WhiteNonPawn, white, side, bonus * 186 / 128);
         histories.update_correction(Correction::BlackNonPawn, black, side, bonus * 186 / 128);
@@ -1169,15 +1182,12 @@ impl<'a> Worker<'a> {
         captures: &[Move],
         depth: i32,
         tt_move: Move,
-        pv_node: bool,
     ) {
         let mut bonus = (133 * depth - 81).min(1487)
             + 364 * i32::from(best_move == tt_move)
             + self.at(ply, 1).stat_score / 28;
         let malus = (968 * depth - 235).min(2244);
-        if !pv_node {
-            bonus += (i64::from(bonus) * (quiets.len() + captures.len()) as i64 / 256) as i32;
-        }
+        bonus += (i64::from(bonus) * (quiets.len() + captures.len()) as i64 / 256) as i32;
         if is_capture_stage(best_move) {
             let square = moved_square(&self.position, best_move);
             let taken = victim_slot(target(&self.position, best_move));
@@ -1747,13 +1757,19 @@ impl<'a> Worker<'a> {
             // Null move search with verification.
             if cut_node
                 && static_eval + 50 * self.at(ply, 0).prior_nmp_fail_high
-                    >= beta - 13 * depth - 47 * i32::from(improving) + 365
+                    >= beta - 14 * depth - 47 * i32::from(improving) + 343
                 && excluded == Move::NULL
                 && non_pawn_material(&self.position, side) != 0
                 && ply >= self.nmp_min_ply
                 && beta >= -2000
             {
-                let reduction = 7 + depth / 3 + ((static_eval - beta) / 256).max(0);
+                // Odd threads reduce one ply less; a search for mate reduces half as much.
+                let mut reduction =
+                    7 + depth / 3 + ((static_eval - beta) / 256).clamp(0, ply as i32 / 2)
+                        - (self.thread & 1) as i32;
+                if seek_mate {
+                    reduction -= reduction / 2;
+                }
                 self.do_null_move(ply);
                 let null_value = -self.search::<false, false>(
                     depth - reduction,
@@ -1780,6 +1796,9 @@ impl<'a> Worker<'a> {
                         self.at_mut(ply, 0).prior_nmp_fail_high += 1;
                         return null_value;
                     }
+                } else if null_value < beta && null_value >= beta - 57 && depth >= 2 {
+                    // The null move only just failed low, so a real move likely holds beta.
+                    depth -= 1;
                 }
             }
             improving |= static_eval >= beta;
@@ -1846,6 +1865,7 @@ impl<'a> Worker<'a> {
             && !is_decisive(beta)
             && is_valid(tt_value)
             && !is_decisive(tt_value)
+            && !seek_mate
         {
             return probcut_beta;
         }
@@ -2009,40 +2029,47 @@ impl<'a> Worker<'a> {
             let capture_history = self.memory.histories.capture(square, victim_slot(taken));
             self.do_move(mv, ply);
             new_depth += extension;
-            // Late move reductions, in 1024ths of a ply.
-            if tt_pv {
-                r -= 3023
-                    + i32::from(PV) * 1004
-                    + i32::from(tt_value > alpha) * 885
-                    + i32::from(tt_depth >= depth) * (816 + i32::from(cut_node) * 940);
-            }
-            r += 697;
-            r -= move_count * 65;
-            r -= correction.abs() / 26_310;
-            if cut_node {
-                r += 4026 + 933 * i32::from(tt_move == Move::NULL);
-            }
-            if tt_capture {
-                r += 1079;
-            }
-            let child_cutoffs = self.at(ply + 1, 0).cutoff_count;
-            if child_cutoffs > 1 {
-                r += 264 + 1095 * i32::from(child_cutoffs > 2) + 1138 * i32::from(all_node);
-            } else if mv == tt_move {
-                r -= 2179;
-            }
-            let stat_score = if capture {
-                873 * victim_value(taken) / 128 + capture_history
-            } else {
-                (2252 * main_history + 1126 * continuation_one + 1093 * continuation_two) / 1024
-            };
-            self.at_mut(ply, 0).stat_score = stat_score;
-            r -= stat_score * 439 / 4096;
-            if !capture && !is_decisive(alpha) {
-                r += 3 * (alpha - eval).clamp(-64, 96);
-            }
-            if all_node {
-                r += r * 276 / (256 * depth + 268);
+            // Late move reductions, in 1024ths of a ply. A non-PV move at depth 1 goes
+            // to quiescence whatever the reduction, so none is worked out there.
+            if PV || depth > 1 {
+                if tt_pv {
+                    r -= 3023
+                        + i32::from(PV) * 1004
+                        + i32::from(is_valid(tt_value) && tt_value > alpha) * 885
+                        + i32::from(tt_depth >= depth) * (816 + i32::from(cut_node) * 940);
+                }
+                r += 697;
+                r -= move_count * 65;
+                r -= correction.abs() / 26_310;
+                if cut_node {
+                    r += 4026 + 933 * i32::from(tt_move == Move::NULL);
+                }
+                if tt_capture {
+                    r += 1079;
+                }
+                let child_cutoffs = self.at(ply + 1, 0).cutoff_count;
+                if child_cutoffs > 1 {
+                    r += 264 + 1095 * i32::from(child_cutoffs > 2) + 1138 * i32::from(all_node);
+                } else if mv == tt_move {
+                    r -= 2179;
+                }
+                let stat_score = if capture {
+                    873 * victim_value(taken) / 128 + capture_history
+                } else {
+                    (2252 * main_history + 1126 * continuation_one + 1093 * continuation_two) / 1024
+                };
+                self.at_mut(ply, 0).stat_score = stat_score;
+                r -= stat_score * 439 / 4096;
+                if !capture && !is_decisive(alpha) {
+                    r += 3 * (alpha - eval).clamp(-64, 96);
+                }
+                if all_node {
+                    r += r * 276 / (256 * depth + 268);
+                }
+                // When seeking a mate, checks are reduced less and other moves more.
+                if seek_mate && r > 0 {
+                    r += (if gives_check { -r } else { r }) / 4;
+                }
             }
             if depth >= 2 && move_count > 1 {
                 // A negative reduction extends by up to two plies, but not deep in the tree,
@@ -2199,9 +2226,8 @@ impl<'a> Worker<'a> {
                 best_move,
                 &quiets[..quiet_count],
                 &captures[..capture_count],
-                depth,
+                depth + i32::from(!in_check && static_eval <= best),
                 tt_move,
-                PV,
             );
             if !PV {
                 let bonus = if best_move == tt_move { 918 } else { -747 };
@@ -2387,11 +2413,7 @@ impl<'a> Worker<'a> {
             let capture = is_capture_stage(mv);
             move_count += 1;
             if !is_loss(best) {
-                if !gives_check
-                    && Some(mv.to()) != previous_to
-                    && !is_loss(futility_base)
-                    && mv.promotion().is_none()
-                {
+                if !gives_check && Some(mv.to()) != previous_to && !is_loss(futility_base) {
                     if move_count > 2 {
                         continue;
                     }
