@@ -35,6 +35,13 @@ pub(super) fn piece_square(piece: Piece, to: usize) -> usize {
 }
 
 /// The continuation table for replies to a move of `piece_square`.
+/// The capture-history entry of a mover and destination, whether the opponent attacks
+/// the destination (Stockfish eb0403f), and `victim`, the kind standing there as an index
+/// plus one, or zero for none.
+pub(super) fn capture_index(piece_square: usize, attacked: bool, victim: usize) -> usize {
+    (piece_square * 2 + usize::from(attacked)) * 8 + victim
+}
+
 pub(super) fn continuation_table(in_check: bool, capture: bool, piece_square: usize) -> usize {
     (usize::from(in_check) * 2 + usize::from(capture)) * PIECE_SQUARES + piece_square
 }
@@ -76,7 +83,7 @@ impl Histories {
         Self {
             main: vec![-5; 2 * MOVE_SLOTS].into_boxed_slice(),
             low_ply: vec![102; LOW_PLY * MOVE_SLOTS].into_boxed_slice(),
-            capture: vec![-742; PIECE_SQUARES * 8].into_boxed_slice(),
+            capture: vec![-742; PIECE_SQUARES * 16].into_boxed_slice(),
             continuation: vec![-586; CONTINUATION_TABLES * PIECE_SQUARES].into_boxed_slice(),
             pawn: vec![-1338; PAWN_SLOTS * PIECE_SQUARES].into_boxed_slice(),
             correction: vec![[[-5; CORRECTION_KINDS]; 2]; CORRECTION_SLOTS].into_boxed_slice(),
@@ -137,17 +144,13 @@ impl Histories {
         );
     }
 
-    /// `victim` is the captured kind's index plus one, or zero for none.
-    pub(super) fn capture(&self, piece_square: usize, victim: usize) -> i32 {
-        i32::from(self.capture[piece_square * 8 + victim])
+    /// `key` comes from `capture_index`.
+    pub(super) fn capture(&self, key: usize) -> i32 {
+        i32::from(self.capture[key])
     }
 
-    pub(super) fn update_capture(&mut self, piece_square: usize, victim: usize, bonus: i32) {
-        gravity(
-            &mut self.capture[piece_square * 8 + victim],
-            bonus,
-            CAPTURE_LIMIT,
-        );
+    pub(super) fn update_capture(&mut self, key: usize, bonus: i32) {
+        gravity(&mut self.capture[key], bonus, CAPTURE_LIMIT);
     }
 
     pub(super) fn continuation(&self, table: usize, piece_square: usize) -> i32 {

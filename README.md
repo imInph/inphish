@@ -166,7 +166,7 @@ target/release/inphish bench
 target/release/inphish perft 4 --fen "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
 ```
 
-`perft` counts leaf positions, `divide` prints counts by root move, `d` prints the board and position state, `eval` prints the hand-written evaluation, which play no longer uses since 4.0.0, and `bench` searches 50 fixed positions at depth 13 (`bench N` for another depth). The command-line FEN must be quoted as one argument. The bench signature is `1641636` nodes.
+`perft` counts leaf positions, `divide` prints counts by root move, `d` prints the board and position state, `eval` prints the hand-written evaluation, which play no longer uses since 4.0.0, and `bench` searches 50 fixed positions at depth 13 (`bench N` for another depth). The command-line FEN must be quoted as one argument. The bench signature is `1488126` nodes.
 
 </details>
 

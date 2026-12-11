@@ -8,11 +8,11 @@
 //! owned, so that a node does not set up kilobytes of storage it may never fill.
 
 use inphzugzwang_core::{
-    bishop_attacks, knight_attacks, pawn_attacks, rook_attacks, Bitboard, Move, MoveFlag, MoveList,
-    PieceType, Position,
+    bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks, Bitboard, Move,
+    MoveFlag, MoveList, PieceType, Position,
 };
 
-use crate::history::{piece_square, Histories, LOW_PLY};
+use crate::history::{capture_index, piece_square, Histories, LOW_PLY};
 
 /// Stockfish's piece values, the scale of capture scores and exchange thresholds.
 pub(super) const PIECE_VALUES: [i32; 6] = [208, 781, 825, 1276, 2538, 0];
@@ -57,6 +57,40 @@ pub(super) fn moved_square(position: &Position, mv: Move) -> usize {
     piece_square(
         position.piece_at(mv.from()).expect("a move has a mover"),
         mv.to().index(),
+    )
+}
+
+/// The squares the side not to move attacks, seen through the mover's king, as
+/// Stockfish's `threats_by(ALL_PIECES)`.
+pub(super) fn enemy_attacks(position: &Position) -> Bitboard {
+    let us = position.side_to_move();
+    let them = us.other();
+    let occupied = position.occupied() ^ position.king(us).bit();
+    let queens = position.pieces(them, PieceType::Queen);
+    let mut attacks = king_attacks(position.king(them));
+    for square in position.pieces(them, PieceType::Pawn) {
+        attacks = attacks | pawn_attacks(them, square);
+    }
+    for square in position.pieces(them, PieceType::Knight) {
+        attacks = attacks | knight_attacks(square);
+    }
+    for square in position.pieces(them, PieceType::Bishop) | queens {
+        attacks = attacks | bishop_attacks(square, occupied);
+    }
+    for square in position.pieces(them, PieceType::Rook) | queens {
+        attacks = attacks | rook_attacks(square, occupied);
+    }
+    attacks
+}
+
+/// A capture's history key, read before the move with `threats` from `enemy_attacks`, so
+/// that an en passant capture or a capturing promotion is filed where move ordering looks
+/// for it (Stockfish a37ad9c).
+pub(super) fn capture_key(position: &Position, mv: Move, threats: Bitboard) -> usize {
+    capture_index(
+        moved_square(position, mv),
+        threats.contains(mv.to()),
+        victim_slot(target(position, mv)),
     )
 }
 
@@ -380,10 +414,13 @@ impl Picker {
 
 /// Capture history plus seven times the value on the destination square.
 fn score_captures(captures: &mut MoveList, position: &Position, histories: &Histories) {
+    if captures.is_empty() {
+        return;
+    }
+    let threats = enemy_attacks(position);
     for entry in captures.entries_mut() {
-        let target = target(position, entry.mv);
-        entry.score = histories.capture(moved_square(position, entry.mv), victim_slot(target))
-            + 7 * victim_value(target);
+        entry.score = histories.capture(capture_key(position, entry.mv, threats))
+            + 7 * victim_value(target(position, entry.mv));
     }
 }
 

@@ -22,8 +22,8 @@ use history::{
     NO_PIECE_SQUARE, SENTINEL,
 };
 use picker::{
-    is_capture, is_capture_stage, moved_square, target, victim, victim_slot, victim_value, Lists,
-    Picker, PIECE_VALUES,
+    capture_key, enemy_attacks, is_capture, is_capture_stage, moved_square, target, victim,
+    victim_value, Lists, Picker, PIECE_VALUES,
 };
 pub use tt::TranspositionTable;
 use tt::{Bound, Previous, Record};
@@ -301,6 +301,8 @@ struct Frame {
     reduction: i32,
     /// Null-move searches from this ply that failed high since its parent was entered.
     prior_nmp_fail_high: i32,
+    /// Capture-history key of `mv`, set by `search` before it plays a move.
+    capture_key: usize,
 }
 
 impl Default for Frame {
@@ -321,6 +323,7 @@ impl Default for Frame {
             cutoff_count: 0,
             reduction: 0,
             prior_nmp_fail_high: 0,
+            capture_key: 0,
         }
     }
 }
@@ -1188,12 +1191,12 @@ impl<'a> Worker<'a> {
             + self.at(ply, 1).stat_score / 28;
         let malus = (968 * depth - 235).min(2244);
         bonus += (i64::from(bonus) * (quiets.len() + captures.len()) as i64 / 256) as i32;
+        let threats = enemy_attacks(&self.position);
         if is_capture_stage(best_move) {
-            let square = moved_square(&self.position, best_move);
-            let taken = victim_slot(target(&self.position, best_move));
+            let key = capture_key(&self.position, best_move, threats);
             self.memory
                 .histories
-                .update_capture(square, taken, bonus * 1427 / 1024);
+                .update_capture(key, bonus * 1427 / 1024);
         } else {
             self.update_quiet_histories(ply, best_move, bonus * 899 / 1024);
             let mut malus = malus * 1159 / 1024;
@@ -1213,11 +1216,10 @@ impl<'a> Worker<'a> {
             }
         }
         for &mv in captures {
-            let square = moved_square(&self.position, mv);
-            let taken = victim_slot(target(&self.position, mv));
+            let key = capture_key(&self.position, mv, threats);
             self.memory
                 .histories
-                .update_capture(square, taken, -malus * 1489 / 1024);
+                .update_capture(key, -malus * 1489 / 1024);
         }
     }
 
@@ -1812,6 +1814,7 @@ impl<'a> Worker<'a> {
             {
                 let mut picker = Picker::probcut(tt_move, probcut_beta - static_eval);
                 let probcut_depth = depth - if improving { 5 } else { 3 };
+                let threats = enemy_attacks(&self.position);
                 let slot = LIST_SLOTS * ply + usize::from(excluded != Move::NULL);
                 while let Some(mv) = picker.next(
                     &self.position,
@@ -1821,6 +1824,7 @@ impl<'a> Worker<'a> {
                     if mv == excluded {
                         continue;
                     }
+                    self.at_mut(ply, 0).capture_key = capture_key(&self.position, mv, threats);
                     self.do_move(mv, ply);
                     let mut value =
                         -self.quiescence::<false>(-probcut_beta, -probcut_beta + 1, ply + 1);
@@ -1878,6 +1882,7 @@ impl<'a> Worker<'a> {
         let mut captures = [Move::NULL; SEARCHED_CAPACITY];
         let mut capture_count = 0;
         let own_material = non_pawn_material(&self.position, side);
+        let threats = enemy_attacks(&self.position);
         let slot = LIST_SLOTS * ply + usize::from(excluded != Move::NULL);
         while let Some(mv) = picker.next(
             &self.position,
@@ -1906,6 +1911,7 @@ impl<'a> Worker<'a> {
             let gives_check = self.position.gives_check(mv);
             let taken = victim(&self.position, mv);
             let on_target = target(&self.position, mv);
+            let key = capture_key(&self.position, mv, threats);
             let mut new_depth = depth - 1;
             let delta = beta - alpha;
             let mut r = self.reduction(improving, depth, move_count, delta);
@@ -1919,10 +1925,7 @@ impl<'a> Worker<'a> {
                 }
                 let mut lmr_depth = new_depth - r / 1024;
                 if capture || gives_check {
-                    let capture_history = self
-                        .memory
-                        .histories
-                        .capture(square, victim_slot(on_target));
+                    let capture_history = self.memory.histories.capture(key);
                     if !gives_check && lmr_depth < 8 {
                         let futility = static_eval
                             + 234
@@ -2026,7 +2029,8 @@ impl<'a> Worker<'a> {
                     histories.continuation(continuations[1], square),
                 )
             };
-            let capture_history = self.memory.histories.capture(square, victim_slot(taken));
+            let capture_history = self.memory.histories.capture(key);
+            self.at_mut(ply, 0).capture_key = key;
             self.do_move(mv, ply);
             new_depth += extension;
             // Late move reductions, in 1024ths of a ply. A non-PV move at depth 1 goes
@@ -2108,9 +2112,12 @@ impl<'a> Worker<'a> {
                     -self.search::<false, false>(reduced, -(alpha + 1), -alpha, ply + 1, !cut_node);
             }
             if PV && (move_count == 1 || value > alpha) && !self.stopped() {
-                if mv == tt_move
-                    && ((is_valid(tt_value) && is_decisive(tt_value) && tt_depth > 0)
-                        || tt_depth > 1)
+                // A root move searched straight into quiescence would leave a one-move
+                // PV for a completed iteration, so it gets a ply (Stockfish ef09b98).
+                if (ROOT && self.root_depth >= 2)
+                    || (mv == tt_move
+                        && ((is_valid(tt_value) && is_decisive(tt_value) && tt_depth > 0)
+                            || tt_depth > 1))
                 {
                     new_depth = new_depth.max(1);
                 }
@@ -2257,10 +2264,9 @@ impl<'a> Worker<'a> {
                         .histories
                         .update_pawn(pawn_key, square, scaled * 324 / 8192);
                 }
-            } else if let Some(captured) = self.position.captured_piece() {
-                self.memory
-                    .histories
-                    .update_capture(square, captured.kind.index() + 1, 892);
+            } else if self.position.captured_piece().is_some() {
+                let key = self.at(ply, 1).capture_key;
+                self.memory.histories.update_capture(key, 892);
             }
         }
         if PV {
