@@ -1,5 +1,10 @@
 # inphzugzwang changelog
 
+## Unreleased
+
+- Faster on x86-64, with the same play: the feature transformer's pairwise products and the search for nonzero input groups now run on AVX2 instead of scalar code, and the first two network layers use the VNNI dot product on CPUs with AVX-VNNI or AVX-512 VNNI. On a 4-core Xeon with AVX-VNNI, one thread, Hash 16, fixed depth 20 on six positions, both builds running side by side: about 619,000 nodes per second against 580,000 (about 7%), and about 3% with AVX2 alone. Apple Silicon is unchanged. Bench signature unchanged: 1525540.
+- Clippy stays clean on Rust 1.100, which reports index loops over lookup tables; the search crate no longer depends on the classical evaluation, which it did not use.
+
 ## 7.0.0 - 2026-10-04 — Open Water
 
 - SFNNv17 network `nn-252f33942263` and the evaluation formula from Stockfish development build `49ea5ded`, replacing Stockfish 19's separate piece-square output. Bundled and external loading match the reference exactly on 2,253 positions. The default search remains 6.2's; bench signature: 1525540.
