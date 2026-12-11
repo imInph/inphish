@@ -4,6 +4,7 @@
 
 - Faster on x86-64, with the same play: the feature transformer's pairwise products and the search for nonzero input groups now run on AVX2 instead of scalar code, and the first two network layers use the VNNI dot product on CPUs with AVX-VNNI or AVX-512 VNNI. On a 4-core Xeon with AVX-VNNI, one thread, Hash 16, fixed depth 20 on six positions, both builds running side by side: about 619,000 nodes per second against 580,000 (about 7%), and about 3% with AVX2 alone. Apple Silicon is unchanged. Bench signature unchanged: 1525540.
 - Clippy stays clean on Rust 1.100, which reports index loops over lookup tables; the search crate no longer depends on the classical evaluation, which it did not use.
+- Search changes from Stockfish's development build after `49ea5ded`, October and November 2026: the near-miss null move with a retuned null-move condition, a capped and thread-dependent null-move reduction, gentler pruning when seeking a mate, deeper history updates when the static evaluation missed the best value, separate pawn correction with and without queens, and smaller fixes to the ttPv reduction, quiescence futility and depth-1 reductions. In 600 games against the previous search at 2+0.02, one thread, Hash 16, from `random8.epd` with colors swapped: +71 -75 =454, -2.3 ± 12.4 Elo, pentanomial [2, 55, 189, 53, 1]. Bench signature: 1641636.
 
 ## 7.0.0 - 2026-10-04 — Open Water
 
