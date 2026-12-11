@@ -10,3 +10,6 @@ bundled-book = []
 
 [dependencies]
 inphzugzwang-core = { path = "../inphzugzwang-core" }
+
+[lints]
+workspace = true

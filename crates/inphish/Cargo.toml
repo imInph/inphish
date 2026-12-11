@@ -15,3 +15,6 @@ inphzugzwang-eval = { path = "../inphzugzwang-eval" }
 inphzugzwang-nnue = { path = "../inphzugzwang-nnue" }
 inphzugzwang-syzygy = { path = "../inphzugzwang-syzygy" }
 inphzugzwang-search = { path = "../inphzugzwang-search" }
+
+[lints]
+workspace = true

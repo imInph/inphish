@@ -9,3 +9,6 @@ codegen-units = 1
 panic = "abort"
 debug = false
 strip = true
+
+[workspace.lints.clippy]
+needless_range_loop = "allow"
