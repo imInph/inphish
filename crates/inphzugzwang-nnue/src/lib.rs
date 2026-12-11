@@ -1370,7 +1370,7 @@ fn update_values(
         return unsafe { simd::update_neon(values, parent, &rows) };
     }
     #[allow(unreachable_code)]
-    update_plain(values, parent, &rows);
+    update_plain::<128>(values, parent, &rows);
 }
 
 /// The weight tables and the features an update removes and adds.
@@ -1394,8 +1394,7 @@ impl Rows<'_> {
 }
 
 #[inline(always)]
-fn update_plain(values: &mut [i16; HALF], parent: &[i16; HALF], rows: &Rows) {
-    const TILE: usize = 128;
+fn update_plain<const TILE: usize>(values: &mut [i16; HALF], parent: &[i16; HALF], rows: &Rows) {
     for start in (0..HALF).step_by(TILE) {
         let range = start..start + TILE;
         let mut tile: [i16; TILE] = parent[range.clone()].try_into().expect("tile width");
@@ -1431,13 +1430,23 @@ fn pairwise(low: &[i16; HALF / 2], high: &[i16; HALF / 2], out: &mut [u8; HALF /
         // SAFETY: Neon is part of the aarch64 baseline.
         unsafe { simd::pairwise_neon(low, high, out) }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        for ((slot, &low), &high) in out.iter_mut().zip(low).zip(high) {
-            // Both factors are at most 255, so their product fits in 16 bits.
-            let (low, high) = (low.clamp(0, 255) as u16, high.clamp(0, 255) as u16);
-            *slot = ((low * high) >> 9) as u8;
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            return unsafe { simd::pairwise_avx2(low, high, out) };
         }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    pairwise_scalar(low, high, out);
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn pairwise_scalar(low: &[i16; HALF / 2], high: &[i16; HALF / 2], out: &mut [u8; HALF / 2]) {
+    for ((slot, &low), &high) in out.iter_mut().zip(low).zip(high) {
+        // Both factors are at most 255, so their product fits in 16 bits.
+        let (low, high) = (low.clamp(0, 255) as u16, high.clamp(0, 255) as u16);
+        *slot = ((low * high) >> 9) as u8;
     }
 }
 
@@ -1468,9 +1477,14 @@ fn first_layer(input: &[u8; HALF], weights: &[i8]) -> [i32; FC0_OUTPUTS] {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was just detected.
-            return unsafe { simd::first_layer_avx2(input, weights) };
+        match simd::x86_level() {
+            // SAFETY: each level is chosen only when its features were detected.
+            simd::X86Level::AvxVnni => return unsafe { simd::first_layer_avxvnni(input, weights) },
+            simd::X86Level::Avx512Vnni => {
+                return unsafe { simd::first_layer_avx512vnni(input, weights) }
+            }
+            simd::X86Level::Avx2 => return unsafe { simd::first_layer_avx2(input, weights) },
+            simd::X86Level::Baseline => {}
         }
     }
     first_layer_scalar(input, weights)
@@ -1514,11 +1528,14 @@ fn products<const ROWS: usize>(input: &[u8], weights: &[i8]) -> [i32; ROWS] {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was just detected and the lengths match.
-            return unsafe { simd::products_avx2(input, weights) };
+        // SAFETY: each level is chosen only when its features were detected, and the
+        // lengths match.
+        match simd::x86_level() {
+            simd::X86Level::AvxVnni => unsafe { simd::products_avxvnni(input, weights) },
+            simd::X86Level::Avx512Vnni => unsafe { simd::products_avx512vnni(input, weights) },
+            simd::X86Level::Avx2 => unsafe { simd::products_avx2(input, weights) },
+            simd::X86Level::Baseline => products_scalar(input, weights),
         }
-        products_scalar(input, weights)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
@@ -1537,8 +1554,6 @@ fn products_scalar<const ROWS: usize>(input: &[u8], weights: &[i8]) -> [i32; ROW
 }
 
 mod simd {
-    #[cfg(target_arch = "x86_64")]
-    use super::GROUP_SLOTS;
     use super::{Rows, FC0_OUTPUTS, HALF};
 
     #[cfg(target_arch = "aarch64")]
@@ -1622,35 +1637,6 @@ mod simd {
         out
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn first_layer_avx2(input: &[u8; HALF], weights: &[i8]) -> [i32; FC0_OUTPUTS] {
-        use std::arch::x86_64::*;
-        let ones = _mm256_set1_epi16(1);
-        let mut sums = [_mm256_setzero_si256(); FC0_OUTPUTS / 8];
-        let mut groups = [0; GROUP_SLOTS];
-        let count = super::nonzero_groups(input, &mut groups);
-        let chunks = input.as_chunks::<4>().0;
-        for &group in &groups[..count] {
-            let group = usize::from(group);
-            let word = u32::from_ne_bytes(chunks[group]);
-            let input = _mm256_set1_epi32(word as i32);
-            let rows = weights[group * 4 * FC0_OUTPUTS..].as_ptr();
-            for (index, sum) in sums.iter_mut().enumerate() {
-                let weights = _mm256_loadu_si256(rows.add(index * 32).cast());
-                // Pair sums stay within 2 * 127 * 128, so the saturating multiply-add is
-                // exact.
-                let pairs = _mm256_maddubs_epi16(input, weights);
-                *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, ones));
-            }
-        }
-        let mut out = [0; FC0_OUTPUTS];
-        for (out, sum) in out.as_chunks_mut::<8>().0.iter_mut().zip(sums) {
-            _mm256_storeu_si256(out.as_mut_ptr().cast(), sum);
-        }
-        out
-    }
-
     /// Sixteen registers of eight lanes hold a 128-lane tile while every row is applied;
     /// byte rows are widened as they are added.
     #[cfg(target_arch = "aarch64")]
@@ -1697,7 +1683,7 @@ mod simd {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn update_avx2(values: &mut [i16; HALF], parent: &[i16; HALF], rows: &Rows) {
-        super::update_plain(values, parent, rows);
+        super::update_plain::<128>(values, parent, rows);
     }
 
     /// Rows go four at a time so that each input load serves four independent sums.
@@ -1727,41 +1713,211 @@ mod simd {
         out
     }
 
+    /// The widest x86-64 instruction set the network layers can use on this machine.
+    #[cfg(target_arch = "x86_64")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum X86Level {
+        Baseline,
+        Avx2,
+        AvxVnni,
+        Avx512Vnni,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn x86_level() -> X86Level {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static LEVEL: AtomicU8 = AtomicU8::new(u8::MAX);
+        let levels = [
+            X86Level::Baseline,
+            X86Level::Avx2,
+            X86Level::AvxVnni,
+            X86Level::Avx512Vnni,
+        ];
+        let cached = LEVEL.load(Ordering::Relaxed);
+        if let Some(&level) = levels.get(usize::from(cached)) {
+            return level;
+        }
+        let level = if !std::is_x86_feature_detected!("avx2") {
+            X86Level::Baseline
+        } else if std::is_x86_feature_detected!("avxvnni") {
+            X86Level::AvxVnni
+        } else if std::is_x86_feature_detected!("avx512vnni")
+            && std::is_x86_feature_detected!("avx512vl")
+        {
+            X86Level::Avx512Vnni
+        } else {
+            X86Level::Avx2
+        };
+        LEVEL.store(level as u8, Ordering::Relaxed);
+        level
+    }
+
+    /// Adds to each 32-bit lane of `sum` the four products of the unsigned input bytes and
+    /// the signed weight bytes in that lane. Inputs never exceed 127 and each pair sum
+    /// stays within 2 * 127 * 128, so the saturating multiply-add is exact.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn products_avx2<const ROWS: usize>(input: &[u8], weights: &[i8]) -> [i32; ROWS] {
+    #[inline]
+    unsafe fn dot_avx2(
+        sum: std::arch::x86_64::__m256i,
+        input: std::arch::x86_64::__m256i,
+        weights: std::arch::x86_64::__m256i,
+    ) -> std::arch::x86_64::__m256i {
         use std::arch::x86_64::*;
-        let ones = _mm256_set1_epi16(1);
-        let mut out = [0; ROWS];
-        let chunks = input.as_chunks::<32>().0;
-        for (group, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let rows: [&[i8]; 4] = std::array::from_fn(|index| {
-                let row = group * 4 + index;
-                &weights[row * input.len()..(row + 1) * input.len()]
-            });
-            let mut sums = [_mm256_setzero_si256(); 4];
-            for (index, chunk) in chunks.iter().enumerate() {
-                let input = _mm256_loadu_si256(chunk.as_ptr().cast());
-                for (sum, row) in sums.iter_mut().zip(rows) {
-                    let weights = _mm256_loadu_si256(row[index * 32..].as_ptr().cast());
-                    // Pair sums stay within 2 * 127 * 128, so the saturating multiply-add
-                    // is exact.
-                    let pairs = _mm256_maddubs_epi16(input, weights);
-                    *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, ones));
-                }
-            }
-            for (out, sum) in out.iter_mut().zip(sums) {
-                let halves = _mm_add_epi32(
-                    _mm256_castsi256_si128(sum),
-                    _mm256_extracti128_si256(sum, 1),
-                );
-                let pairs = _mm_add_epi32(halves, _mm_shuffle_epi32(halves, 0b01_00_11_10));
-                let total = _mm_add_epi32(pairs, _mm_shuffle_epi32(pairs, 0b10_11_00_01));
-                *out = _mm_cvtsi128_si32(total);
-            }
-        }
-        out
+        let pairs = _mm256_maddubs_epi16(input, weights);
+        _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, _mm256_set1_epi16(1)))
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,avxvnni")]
+    #[inline]
+    unsafe fn dot_avxvnni(
+        sum: std::arch::x86_64::__m256i,
+        input: std::arch::x86_64::__m256i,
+        weights: std::arch::x86_64::__m256i,
+    ) -> std::arch::x86_64::__m256i {
+        std::arch::x86_64::_mm256_dpbusd_avx_epi32(sum, input, weights)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,avx512vnni,avx512vl")]
+    #[inline]
+    unsafe fn dot_avx512vnni(
+        sum: std::arch::x86_64::__m256i,
+        input: std::arch::x86_64::__m256i,
+        weights: std::arch::x86_64::__m256i,
+    ) -> std::arch::x86_64::__m256i {
+        std::arch::x86_64::_mm256_dpbusd_epi32(sum, input, weights)
+    }
+
+    /// A bit for each group of four inputs that are not all zero, eight groups to a
+    /// compare.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn nonzero_mask_avx2(input: &[u8; HALF]) -> [u64; HALF / 256] {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        std::array::from_fn(|word| {
+            (0..8).fold(0, |mask, step| {
+                let lanes = _mm256_loadu_si256(input.as_ptr().add(word * 256 + step * 32).cast());
+                let zeros =
+                    _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(lanes, zero)));
+                mask | (u64::from(!zeros as u8) << (step * 8))
+            })
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn pairwise_avx2(
+        low: &[i16; HALF / 2],
+        high: &[i16; HALF / 2],
+        out: &mut [u8; HALF / 2],
+    ) {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let ceiling = _mm256_set1_epi16(255);
+        let load = |values: &[i16; HALF / 2], offset: usize| {
+            let lanes = _mm256_loadu_si256(values.as_ptr().add(offset).cast());
+            _mm256_min_epi16(_mm256_max_epi16(lanes, zero), ceiling)
+        };
+        for start in (0..HALF / 2).step_by(32) {
+            // Both factors are at most 255, so the low 16 bits hold the whole product.
+            let products: [__m256i; 2] = std::array::from_fn(|half| {
+                let offset = start + half * 16;
+                _mm256_srli_epi16::<9>(_mm256_mullo_epi16(load(low, offset), load(high, offset)))
+            });
+            let packed = _mm256_packus_epi16(products[0], products[1]);
+            let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
+            _mm256_storeu_si256(out.as_mut_ptr().add(start).cast(), ordered);
+        }
+    }
+
+    /// The sparse first layer and the dense products, compiled once per instruction set
+    /// with the matching four-byte dot product.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! x86_layers {
+        ($first:ident, $products:ident, $features:literal, $dot:ident) => {
+            #[target_feature(enable = $features)]
+            pub unsafe fn $first(input: &[u8; HALF], weights: &[i8]) -> [i32; FC0_OUTPUTS] {
+                use std::arch::x86_64::*;
+                let mut sums = [_mm256_setzero_si256(); FC0_OUTPUTS / 8];
+                let chunks = input.as_chunks::<4>().0;
+                for (index, &word) in nonzero_mask_avx2(input).iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let group = index * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let input = _mm256_set1_epi32(u32::from_ne_bytes(chunks[group]) as i32);
+                        let rows = weights[group * 4 * FC0_OUTPUTS..].as_ptr();
+                        for (index, sum) in sums.iter_mut().enumerate() {
+                            let weights = _mm256_loadu_si256(rows.add(index * 32).cast());
+                            *sum = $dot(*sum, input, weights);
+                        }
+                    }
+                }
+                let mut out = [0; FC0_OUTPUTS];
+                for (out, sum) in out.as_chunks_mut::<8>().0.iter_mut().zip(sums) {
+                    _mm256_storeu_si256(out.as_mut_ptr().cast(), sum);
+                }
+                out
+            }
+
+            /// Rows go four at a time so that each input load serves four sums.
+            #[target_feature(enable = $features)]
+            pub unsafe fn $products<const ROWS: usize>(
+                input: &[u8],
+                weights: &[i8],
+            ) -> [i32; ROWS] {
+                use std::arch::x86_64::*;
+                let mut out = [0; ROWS];
+                let chunks = input.as_chunks::<32>().0;
+                for (group, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let rows: [&[i8]; 4] = std::array::from_fn(|index| {
+                        let row = group * 4 + index;
+                        &weights[row * input.len()..(row + 1) * input.len()]
+                    });
+                    let mut sums = [_mm256_setzero_si256(); 4];
+                    for (index, chunk) in chunks.iter().enumerate() {
+                        let input = _mm256_loadu_si256(chunk.as_ptr().cast());
+                        for (sum, row) in sums.iter_mut().zip(rows) {
+                            let weights = _mm256_loadu_si256(row[index * 32..].as_ptr().cast());
+                            *sum = $dot(*sum, input, weights);
+                        }
+                    }
+                    // Sums of rows 0 and 1, then 2 and 3, interleaved by pairs of lanes;
+                    // one more round leaves each row's total split across the two halves.
+                    let low = _mm256_hadd_epi32(sums[0], sums[1]);
+                    let high = _mm256_hadd_epi32(sums[2], sums[3]);
+                    let quads = _mm256_hadd_epi32(low, high);
+                    let totals = _mm_add_epi32(
+                        _mm256_castsi256_si128(quads),
+                        _mm256_extracti128_si256::<1>(quads),
+                    );
+                    _mm_storeu_si128(out.as_mut_ptr().cast(), totals);
+                }
+                out
+            }
+        };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    x86_layers!(first_layer_avx2, products_avx2, "avx2", dot_avx2);
+    #[cfg(target_arch = "x86_64")]
+    x86_layers!(
+        first_layer_avxvnni,
+        products_avxvnni,
+        "avx2,avxvnni",
+        dot_avxvnni
+    );
+    #[cfg(target_arch = "x86_64")]
+    x86_layers!(
+        first_layer_avx512vnni,
+        products_avx512vnni,
+        "avx2,avx512vnni,avx512vl",
+        dot_avx512vnni
+    );
 }
 
 /// HalfKAv2_hm feature index. The perspective's king chooses one of 32 buckets by its
@@ -1963,6 +2119,72 @@ mod tests {
                     products::<16>(&input, &weights),
                     products_scalar::<16>(&input, &weights)
                 );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn every_x86_level_matches_scalar() {
+        let mut state = 0x9e6c_63d0_676a_9a99_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        let avxvnni = avx2 && std::is_x86_feature_detected!("avxvnni");
+        let avx512vnni = avx2
+            && std::is_x86_feature_detected!("avx512vnni")
+            && std::is_x86_feature_detected!("avx512vl");
+        for _ in 0..50 {
+            let low: [i16; HALF / 2] = std::array::from_fn(|_| next() as i16 % 400);
+            let high: [i16; HALF / 2] = std::array::from_fn(|_| next() as i16 % 400);
+            let mut expected = [0; HALF / 2];
+            pairwise_scalar(&low, &high, &mut expected);
+            if avx2 {
+                let mut out = [0; HALF / 2];
+                // SAFETY: AVX2 was detected.
+                unsafe { simd::pairwise_avx2(&low, &high, &mut out) };
+                assert_eq!(out, expected);
+            }
+
+            let input: [u8; HALF] = std::array::from_fn(|_| {
+                if next() % 3 == 0 {
+                    (next() % 128) as u8
+                } else {
+                    0
+                }
+            });
+            let weights: Vec<i8> = (0..FC0_OUTPUTS * HALF).map(|_| next() as i8).collect();
+            let dense_input: Vec<u8> = (0..64).map(|_| (next() % 128) as u8).collect();
+            let dense_weights: Vec<i8> = (0..64 * 32).map(|_| next() as i8).collect();
+            let sparse = first_layer_scalar(&input, &weights);
+            let dense = products_scalar::<32>(&dense_input, &dense_weights);
+            // SAFETY: each version runs only when its features were detected.
+            unsafe {
+                if avx2 {
+                    assert_eq!(simd::first_layer_avx2(&input, &weights), sparse);
+                    assert_eq!(
+                        simd::products_avx2::<32>(&dense_input, &dense_weights),
+                        dense
+                    );
+                }
+                if avxvnni {
+                    assert_eq!(simd::first_layer_avxvnni(&input, &weights), sparse);
+                    assert_eq!(
+                        simd::products_avxvnni::<32>(&dense_input, &dense_weights),
+                        dense
+                    );
+                }
+                if avx512vnni {
+                    assert_eq!(simd::first_layer_avx512vnni(&input, &weights), sparse);
+                    assert_eq!(
+                        simd::products_avx512vnni::<32>(&dense_input, &dense_weights),
+                        dense
+                    );
+                }
             }
         }
     }
