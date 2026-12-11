@@ -2,6 +2,9 @@
 //! https://github.com/official-stockfish/Stockfish), stored as two lockless words per
 //! entry: the data, and the key xor the data, so that a torn write fails the key check.
 
+use std::alloc::Layout;
+use std::mem::{align_of, size_of};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
@@ -84,15 +87,6 @@ struct Entry {
     data: AtomicU64,
 }
 
-impl Default for Entry {
-    fn default() -> Self {
-        Self {
-            key_xor_data: AtomicU64::new(0),
-            data: AtomicU64::new(0),
-        }
-    }
-}
-
 impl Entry {
     /// The entry's data if it holds `key`.
     fn load(&self, key: u64) -> Option<u64> {
@@ -112,12 +106,71 @@ struct Cluster {
     entries: [Entry; ENTRIES_PER_CLUSTER],
 }
 
-impl Default for Cluster {
-    fn default() -> Self {
-        Self {
-            entries: std::array::from_fn(|_| Entry::default()),
+/// The table's clusters, zeroed, which is an empty entry. On Linux a table of 2 MiB or
+/// more is aligned to 2 MiB and offered to the kernel for huge pages before it is first
+/// written, as Stockfish does, since probes at random addresses otherwise keep missing
+/// the address translation cache.
+struct Clusters {
+    start: NonNull<Cluster>,
+    len: usize,
+    layout: Layout,
+}
+
+const HUGE_PAGE: usize = 2 * 1024 * 1024;
+
+impl Clusters {
+    fn new(len: usize) -> Option<Self> {
+        let bytes = len.checked_mul(size_of::<Cluster>())?;
+        let align = if cfg!(target_os = "linux") && bytes >= HUGE_PAGE {
+            HUGE_PAGE
+        } else {
+            align_of::<Cluster>()
+        };
+        let layout = Layout::from_size_align(bytes, align).ok()?;
+        if layout.size() == 0 {
+            return None;
         }
+        // SAFETY: the layout has a nonzero size.
+        let start = NonNull::new(unsafe { std::alloc::alloc(layout) }.cast::<Cluster>())?;
+        #[cfg(target_os = "linux")]
+        if align == HUGE_PAGE {
+            // SAFETY: the range is this allocation, and the advice only changes how the
+            // kernel backs it. Without huge pages the table still works.
+            unsafe { madvise(start.as_ptr().cast(), bytes, MADV_HUGEPAGE) };
+        }
+        // SAFETY: the allocation holds `len` clusters, and all-zero atomics are valid.
+        unsafe { std::ptr::write_bytes(start.as_ptr(), 0, len) };
+        Some(Self { start, len, layout })
     }
+}
+
+impl std::ops::Deref for Clusters {
+    type Target = [Cluster];
+
+    fn deref(&self) -> &[Cluster] {
+        // SAFETY: `start` holds `len` initialized clusters until the table is dropped.
+        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for Clusters {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout.
+        unsafe { std::alloc::dealloc(self.start.as_ptr().cast(), self.layout) };
+    }
+}
+
+// SAFETY: clusters are only reached through shared references to atomics.
+unsafe impl Send for Clusters {}
+// SAFETY: as above.
+unsafe impl Sync for Clusters {}
+
+#[cfg(target_os = "linux")]
+const MADV_HUGEPAGE: i32 = 14;
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn madvise(address: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
 }
 
 /// What time management carries from one search of a game to the next.
@@ -143,7 +196,7 @@ impl Default for Previous {
 /// The shared transposition table, which also keeps each search thread's statistics
 /// and the time-management state between moves, so that all are cleared together.
 pub struct TranspositionTable {
-    clusters: Box<[Cluster]>,
+    clusters: Clusters,
     generation: AtomicU8,
     memories: Mutex<Vec<Memory>>,
     previous: Mutex<Previous>,
@@ -155,11 +208,8 @@ impl TranspositionTable {
         if count == 0 {
             return None;
         }
-        let mut clusters = Vec::new();
-        clusters.try_reserve_exact(count).ok()?;
-        clusters.resize_with(count, Cluster::default);
         Some(Self {
-            clusters: clusters.into_boxed_slice(),
+            clusters: Clusters::new(count)?,
             generation: AtomicU8::new(0),
             memories: Mutex::new(Vec::new()),
             previous: Mutex::new(Previous::default()),

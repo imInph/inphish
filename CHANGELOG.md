@@ -4,6 +4,7 @@
 
 - Faster on x86-64, with the same play: the feature transformer's pairwise products and the search for nonzero input groups now run on AVX2 instead of scalar code, and the first two network layers use the VNNI dot product on CPUs with AVX-VNNI or AVX-512 VNNI. On a 4-core Xeon with AVX-VNNI, one thread, Hash 16, fixed depth 20 on six positions, both builds running side by side: about 619,000 nodes per second against 580,000 (about 7%), and about 3% with AVX2 alone. Apple Silicon is unchanged. Bench signature unchanged: 1525540.
 - Clippy stays clean on Rust 1.100, which reports index loops over lookup tables; the search crate no longer depends on the classical evaluation, which it did not use.
+- On Linux the hash table asks the kernel for 2 MiB pages, as Stockfish does, and is aligned for them. Where transparent huge pages are enabled for such requests, as on most distributions, probes miss the address cache less often: on the same Xeon, Hash 256 and 512, fixed depth 20, about 4 to 6% more nodes per second. Bench signature unchanged: 1525540.
 
 ## 7.0.0 - 2026-10-04 — Open Water
 
