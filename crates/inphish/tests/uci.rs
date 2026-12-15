@@ -154,7 +154,9 @@ fn uci_ponder_lifecycle() {
     assert!(!engine.until("bestmove ").contains(" ponder "));
     engine.send("setoption name Ponder value true");
     engine.send("setoption name Clear Hash");
-    engine.send("go depth 4");
+    // Deep enough that the line has a reply: at depth 4 the bundled network's line ends
+    // after the first move and the table holds no reply either.
+    engine.send("go depth 6");
     let best = engine.until("bestmove ");
     let words: Vec<_> = best.split_whitespace().collect();
     assert_eq!(words.len(), 4, "{best}");
@@ -217,10 +219,13 @@ fn uci_evalfile() {
         words[index + 1].parse::<i32>().unwrap()
     };
     let path = std::env::temp_dir().join(format!("inphish network {}.nnue", std::process::id()));
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../inphzugzwang-nnue/net/nn-252f33942263.nnue");
-    let mut bytes = std::fs::read(source).unwrap();
-    // Change the final layer stack's output bias, used in positions with 29-32 pieces.
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../inphzugzwang-nnue/net");
+    let mut bytes: Vec<u8> = (0..2)
+        .flat_map(|part| {
+            std::fs::read(source.join(format!("nn-f12a5c2e781c.nnue.part{part}"))).unwrap()
+        })
+        .collect();
+    // Change the final layer stack's output bias, used in the starting position.
     let bias = bytes.len() - 132;
     let value = i32::from_le_bytes(bytes[bias..bias + 4].try_into().unwrap()) + 1600;
     bytes[bias..bias + 4].copy_from_slice(&value.to_le_bytes());
@@ -229,7 +234,7 @@ fn uci_evalfile() {
     engine.until("info depth 1");
     engine.send(&format!("setoption name EvalFile value {}", path.display()));
     assert!(engine
-        .until("info string loaded SFNNv17 network")
+        .until("info string loaded SFNNv20 network")
         .ends_with(&path.display().to_string()));
     engine.send("isready");
     engine.until("readyok");
@@ -268,7 +273,7 @@ fn uci_evalfile() {
         let line = engine.lines.recv_timeout(Duration::from_secs(10)).unwrap();
         if line.starts_with("bestmove ") {
             finished += 1;
-        } else if line.starts_with("info string using bundled SFNNv17 network") {
+        } else if line.starts_with("info string using bundled SFNNv20 network") {
             restored = true;
         } else if line.starts_with("info depth 1 ") {
             queued_score = Some(score(&line));

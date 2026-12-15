@@ -363,7 +363,6 @@ struct Worker<'a> {
     completed_depth: i32,
     root_delta: i32,
     nmp_min_ply: usize,
-    optimism: [i32; 2],
     /// The value of a draw for each side to move: less than even for the root side by
     /// the contempt, more for the other.
     draw: [i32; 2],
@@ -865,7 +864,6 @@ impl<'a> Worker<'a> {
             completed_depth: 0,
             root_delta: 1,
             nmp_min_ply: 0,
-            optimism: [0; 2],
             last_iteration_pv: Vec::new(),
             pv: vec![[Move::NULL; MAX_PLY + 2]; MAX_PLY + 2].into_boxed_slice(),
             pv_len: vec![0; MAX_PLY + 2].into_boxed_slice(),
@@ -1034,14 +1032,13 @@ impl<'a> Worker<'a> {
         self.position.make_null();
     }
 
-    /// Stockfish 19's evaluation for the side to move, with its optimism.
+    /// The development build's evaluation for the side to move.
     fn evaluate(&mut self) -> i32 {
         let position = &self.position;
-        let optimism = self.optimism[position.side_to_move().index()];
         self.memory
             .accumulators
             .evaluate(position)
-            .evaluation_with_optimism(position, optimism)
+            .evaluation(position)
     }
 
     fn value_draw(&self) -> i32 {
@@ -1264,7 +1261,6 @@ impl<'a> Worker<'a> {
             return;
         }
         let main = self.is_main();
-        let us = self.position.side_to_move().index();
         let previous = self.tt.previous();
         // With no earlier search in the game the falling-eval term takes its maximum, as
         // Stockfish's does on the first move.
@@ -1326,9 +1322,6 @@ impl<'a> Worker<'a> {
                 let average = root.average_score;
                 let mut alpha = (average - delta).max(-VALUE_INFINITE);
                 let mut beta = (average + delta).min(VALUE_INFINITE);
-                let optimism = 114 * average / (average.abs() + 85);
-                self.optimism[us] = optimism;
-                self.optimism[1 - us] = -optimism;
                 if self.pv_index == 0 {
                     fail_high_recovery = (fail_high_recovery - 2).max(0);
                 }

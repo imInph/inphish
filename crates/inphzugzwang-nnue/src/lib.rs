@@ -1,8 +1,8 @@
-//! Inference for the network `nn-252f33942263` of Stockfish's development build
-//! `49ea5ded`, bundled in the binary. Three feature sets feed one accumulator per
-//! perspective: HalfKAv2_hm piece squares, threats of one piece on another, and pairs of
-//! pawns on the same or neighbouring files. The arithmetic follows that build exactly, so
-//! for any position the value equals what it computes with the same network.
+//! Inference for the SFNNv20 network `nn-f12a5c2e781c` of Stockfish's development build
+//! `84eda064`, bundled in the binary. Three feature sets feed one accumulator per
+//! perspective: K32H3 piece squares, threats of one piece on another, and pairs of pawns
+//! on the same or neighbouring files. The arithmetic follows that build exactly, so for
+//! any position the value equals what it computes with the same network.
 
 use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
@@ -14,11 +14,17 @@ use inphzugzwang_core::{
 
 /// Width of one perspective's accumulator.
 pub const HALF: usize = 1024;
-/// Layer stacks, chosen by piece count.
-const LAYER_STACKS: usize = 8;
+/// Layer-stack keys: piece-count band, queens, pawn layout and officers. A network
+/// stores fewer stacks and maps each key to one of them.
+const RAW_STACKS: usize = 192;
 /// Features per king bucket: ten piece kinds and the kings, by 64 squares.
 const PIECE_SQUARES: usize = 11 * 64;
-const PSQ_INPUTS: usize = 32 * PIECE_SQUARES;
+/// Piece-square features of one block, for 32 king buckets.
+const PSQ_BLOCK: usize = 32 * PIECE_SQUARES;
+/// Blocks by heavy material: no rook or queen, rooks or queens but no enemy queen, an
+/// enemy queen.
+const BLOCKS: usize = 3;
+const PSQ_INPUTS: usize = BLOCKS * PSQ_BLOCK;
 const THREAT_INPUTS: usize = 59_808;
 /// Unordered pairs of 96 pawn identities: two colours by the 48 squares of ranks 2 to 7.
 const PAIR_INPUTS: usize = 96 * 95 / 2;
@@ -29,11 +35,11 @@ const FC1_INPUTS: usize = 2 * FC0_OUTPUTS;
 const FC1_OUTPUTS: usize = 32;
 const FC2_INPUTS: usize = FC1_INPUTS + 2 * FC1_OUTPUTS;
 const VERSION: u32 = 0x6A44_8AFA;
-const NETWORK_HASH: u32 = 0xA85B_2205;
-const TRANSFORMER_HASH: u32 = 0xCB68_5313;
+const NETWORK_HASH: u32 = 0x9A4F_CB66;
+const STACK_TABLE_HASH: u32 = 0x5A7A_B1E5;
+const TRANSFORMER_HASH: u32 = 0xA306_0B95;
 const STACK_HASH: u32 = 0x6333_7116;
 const WEIGHT_SCALE_BITS: u32 = 6;
-const OUTPUT_SCALE: i32 = 16;
 /// Upper bound of simultaneously active threat or pawn-pair features, as in Stockfish.
 const MAX_EXTRA: usize = 256;
 /// Capacity for the threat and pawn-pair features one move changes for a perspective:
@@ -55,9 +61,11 @@ const PIECE_KINDS: [PieceType; 6] = [
     PieceType::King,
 ];
 
-const NET: &[u8] = include_bytes!("../net/nn-252f33942263.nnue");
+/// The network is kept in two parts below GitHub's file size limit; the build script
+/// joins them.
+const NET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nn-f12a5c2e781c.nnue"));
 
-/// One of the eight layer stacks after the feature transformer.
+/// One of the layer stacks after the feature transformer.
 struct Stack {
     fc0_bias: [i32; FC0_OUTPUTS],
     /// Stored by groups of four inputs: for each group, each output's four weights.
@@ -70,9 +78,11 @@ struct Stack {
 
 pub struct Network {
     feature_bias: Box<[i16]>,
-    feature_weights: Box<[i16]>,
+    feature_weights: Box<[i8]>,
     extra_weights: Box<[i8]>,
     stacks: Box<[Stack]>,
+    /// The stored stack for each layer-stack key.
+    stack_index: [u16; RAW_STACKS],
 }
 
 /// Feature-transformer sums for both perspectives, indexed by colour.
@@ -95,39 +105,18 @@ pub struct Output {
 }
 
 impl Output {
-    /// The development build's `Eval::evaluate` with no optimism.
+    /// The development build's `Eval::evaluate`: the output scaled up with the material
+    /// left, damped by the fifty-move counter and kept below the tablebase range.
     pub fn evaluation(&self, position: &Position) -> i32 {
-        self.evaluation_with_optimism(position, 0)
-    }
-
-    /// The development build's `Eval::evaluate`: the output leans with how far it agrees
-    /// with a material count, as does `optimism` for the side to move, set from the root
-    /// score; it is then scaled up with the material left, damped by the fifty-move
-    /// counter and kept below the tablebase range.
-    pub fn evaluation_with_optimism(&self, position: &Position, optimism: i32) -> i32 {
-        let nnue = self.positional;
-        let material = simple_eval(position);
-        let material_norm = material * 1024 / (material.abs() + 1024);
-        let nnue_norm = nnue * 1024 / (nnue.abs() + 1024);
-        let alignment = material_norm * nnue_norm / 512;
-        let base = nnue + nnue * alignment / 65_536 + optimism * alignment / 16_384;
         let pawns = (position.pieces(Color::White, PieceType::Pawn)
             | position.pieces(Color::Black, PieceType::Pawn))
         .count() as i64;
-        let total = 521 * pawns + i64::from(non_pawn_material(position));
-        let value = (i64::from(base) * (90_649 + total) / 90_649) as i32;
+        let material = 521 * pawns + i64::from(non_pawn_material(position));
+        let value = self.positional;
+        let value = value + (material * i64::from(value) / 90_649) as i32;
         let value = value - value * position.halfmove_clock() as i32 / 189;
         value.clamp(-31_506, 31_506)
     }
-}
-
-/// Stockfish's `simple_eval`: the material balance for the side to move.
-fn simple_eval(position: &Position) -> i32 {
-    let us = position.side_to_move();
-    let them = us.other();
-    let pawns = position.pieces(us, PieceType::Pawn).count() as i32
-        - position.pieces(them, PieceType::Pawn).count() as i32;
-    208 * pawns + side_material(position, us) - side_material(position, them)
 }
 
 /// Knights, bishops, rooks and queens of both sides at Stockfish's middlegame values.
@@ -333,11 +322,10 @@ fn encode_threat(attacker: usize, from: Square, to: Square, attacked: usize) -> 
         | attacked as u32
 }
 
-/// The threat and pawn-pair features mirror the board so that the perspective's king
-/// stands on files a to d, the opposite of the piece-square features, and rotate it for
-/// Black.
+/// The threat and pawn-pair features mirror the board as the piece-square features do,
+/// so that the perspective's king stands on files e to h, and rotate it for Black.
 fn extra_orientation(perspective: Color, king: Square) -> usize {
-    (if king.file() < 4 { 0 } else { 7 }) ^ (56 * perspective.index())
+    (if king.file() < 4 { 7 } else { 0 }) ^ (56 * perspective.index())
 }
 
 /// Feature indices of encoded threats and pawn pairs for one perspective.
@@ -573,8 +561,8 @@ fn difference(before: &[u32], after: &[u32]) -> (List<TOUCHING>, List<TOUCHING>)
     (gone, new)
 }
 
-/// Accumulators last computed for each perspective and king square, with the pieces
-/// they were computed for. A king move refreshes the piece-square part from the entry
+/// Accumulators last computed for each perspective, block and king square, with the
+/// pieces they were computed for. A king move refreshes the piece-square part from the entry
 /// for its new square by adding and removing only the pieces that differ, instead of
 /// summing every piece; the threat and pawn-pair parts are then summed afresh.
 pub struct RefreshCache {
@@ -598,8 +586,12 @@ impl RefreshCache {
             pieces: [[Bitboard::EMPTY; 6]; 2],
         };
         Self {
-            entries: vec![empty; 2 * 64].into_boxed_slice(),
+            entries: vec![empty; 2 * BLOCKS * 64].into_boxed_slice(),
         }
+    }
+
+    fn slot(perspective: Color, block: usize, king: Square) -> usize {
+        (perspective.index() * BLOCKS + block) * 64 + king.index()
     }
 }
 
@@ -634,7 +626,14 @@ impl Changes {
 
     /// Becomes the changes `dirty` records, with the piece-square features when `psq` is
     /// set. Refilling one value spares clearing new lists for every update.
-    fn fill(&mut self, dirty: &Dirty, perspective: Color, king: Square, psq: bool, weights: &[i8]) {
+    fn fill(
+        &mut self,
+        dirty: &Dirty,
+        perspective: Color,
+        (king, block): (Square, usize),
+        psq: bool,
+        weights: &[i8],
+    ) {
         let changes = self;
         changes.removed_len = 0;
         changes.added_len = 0;
@@ -643,11 +642,12 @@ impl Changes {
         if psq {
             for &(piece, square) in dirty.removed() {
                 changes.removed[changes.removed_len] =
-                    feature(perspective, king, piece, square) as u32;
+                    feature(perspective, king, block, piece, square) as u32;
                 changes.removed_len += 1;
             }
             for &(piece, square) in dirty.added() {
-                changes.added[changes.added_len] = feature(perspective, king, piece, square) as u32;
+                changes.added[changes.added_len] =
+                    feature(perspective, king, block, piece, square) as u32;
                 changes.added_len += 1;
             }
         }
@@ -689,12 +689,63 @@ impl Changes {
     }
 }
 
+/// The heavy pieces that decide each perspective's piece-square block.
+#[derive(Clone, Copy)]
+struct Heavy {
+    queens: [i32; 2],
+    rooks_and_queens: i32,
+}
+
+impl Heavy {
+    fn of(position: &Position) -> Self {
+        let queens = [Color::White, Color::Black]
+            .map(|color| position.pieces(color, PieceType::Queen).count() as i32);
+        let rooks = (position.pieces(Color::White, PieceType::Rook)
+            | position.pieces(Color::Black, PieceType::Rook))
+        .count() as i32;
+        Self {
+            queens,
+            rooks_and_queens: rooks + queens[0] + queens[1],
+        }
+    }
+
+    /// Stockfish's K32H3 block: 2 when the opponent has a queen, otherwise 1 when a rook
+    /// or queen is on the board, otherwise 0.
+    fn block(&self, perspective: Color) -> usize {
+        if self.queens[perspective.other().index()] > 0 {
+            2
+        } else {
+            usize::from(self.rooks_and_queens > 0)
+        }
+    }
+
+    /// The heavy pieces before the move that `dirty` records.
+    fn undo(&self, dirty: &Dirty) -> Self {
+        let mut before = *self;
+        let mut count = |piece: Piece, sign: i32| {
+            if piece.kind == PieceType::Queen {
+                before.queens[piece.color.index()] += sign;
+            }
+            if matches!(piece.kind, PieceType::Queen | PieceType::Rook) {
+                before.rooks_and_queens += sign;
+            }
+        };
+        for &(piece, _) in dirty.added() {
+            count(piece, -1);
+        }
+        for &(piece, _) in dirty.removed() {
+            count(piece, 1);
+        }
+        before
+    }
+}
+
 /// The accumulators of the positions from the search's root to the current one, as
 /// Stockfish 19's `AccumulatorStack` keeps them. Making a move only records what it
 /// changed; a perspective's accumulator is brought up to date when a position is
-/// evaluated, from the nearest one computed before it, or, past a move of its own king,
-/// by a refresh of the current position from which the earlier ones are then derived
-/// backwards. A null move leaves the stack alone, since the pieces stay where they are.
+/// evaluated, from the nearest one computed before it, or, past a move of its own king
+/// or a change of its piece-square block, by a refresh of the current position from which
+/// the earlier ones are then derived backwards. A null move leaves the stack alone, since the pieces stay where they are.
 pub struct AccumulatorStack {
     network: Arc<Network>,
     entries: Box<[StackEntry]>,
@@ -807,8 +858,20 @@ impl AccumulatorStack {
                     .king()
                     .is_some_and(|(color, _, _)| color == perspective)
         };
+        // Walking back, the heavy pieces of each position come from the next one by
+        // undoing its move, so that a move changing the block is found.
+        let mut heavy = Heavy::of(position);
+        let block = heavy.block(perspective);
         let mut last = top;
-        while !self.entries[last].computed[side] && !refreshes(&self.entries[last].dirty) {
+        let mut block_changed = false;
+        while !self.entries[last].computed[side] {
+            let dirty = &self.entries[last].dirty;
+            let before = heavy.undo(dirty);
+            block_changed = before.block(perspective) != heavy.block(perspective);
+            if block_changed || refreshes(dirty) {
+                break;
+            }
+            heavy = before;
             last -= 1;
         }
         let network = &self.network;
@@ -822,7 +885,7 @@ impl AccumulatorStack {
                     next - 1,
                     next,
                     perspective,
-                    king,
+                    (king, block),
                 );
             }
             return;
@@ -831,6 +894,7 @@ impl AccumulatorStack {
         let (parent, entry) = (&earlier[top - 1], &mut later[0]);
         let values = &mut entry.accumulator.values[side];
         let hybrid = last == top
+            && !block_changed
             && parent.computed[side]
             && network.king_hybrid(
                 &parent.accumulator.values[side],
@@ -853,7 +917,7 @@ impl AccumulatorStack {
                 next + 1,
                 next,
                 perspective,
-                king,
+                (king, block),
             );
         }
     }
@@ -866,7 +930,7 @@ impl AccumulatorStack {
         from: usize,
         to: usize,
         perspective: Color,
-        king: Square,
+        king: (Square, usize),
     ) {
         let side = perspective.index();
         let forward = to > from;
@@ -948,40 +1012,20 @@ impl Reader<'_> {
         Ok(self.take(count)?.iter().map(|&byte| byte as i8).collect())
     }
 
-    /// A block of `count` signed 16-bit LEB128 values behind Stockfish's magic string.
-    fn leb128(&mut self, count: usize) -> Result<Box<[i16]>, &'static str> {
-        if self.take(17)? != b"COMPRESSED_LEB128" {
-            return Err("network block is not LEB128 compressed");
-        }
-        let length = self.u32()? as usize;
-        if !(count..=3 * count).contains(&length) {
-            return Err("network block has the wrong length");
-        }
-        let bytes = self.take(length)?;
-        let mut values = Vec::with_capacity(count);
-        let (mut result, mut shift) = (0_u32, 0_u32);
-        for &byte in bytes {
-            if shift >= 21 || values.len() == count {
-                return Err("network block has invalid values");
-            }
-            result |= u32::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                let value = if byte & 0x40 == 0 {
-                    result
-                } else {
-                    result | !((1_u32 << shift) - 1)
-                };
-                values.push(
-                    i16::try_from(value as i32).map_err(|_| "network weight is out of range")?,
-                );
-                (result, shift) = (0, 0);
-            }
-        }
-        if values.len() != count || shift != 0 {
-            return Err("network block has the wrong length");
-        }
-        Ok(values.into_boxed_slice())
+    fn i16s(&mut self, count: usize) -> Result<Box<[i16]>, &'static str> {
+        Ok(self
+            .take(count * 2)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect())
+    }
+
+    fn u16(&mut self) -> Result<u16, &'static str> {
+        Ok(u16::from_le_bytes(
+            self.take(2)?.try_into().expect("two bytes"),
+        ))
     }
 }
 
@@ -989,49 +1033,84 @@ impl Network {
     /// Loads only the supported architecture, bounding the file before allocating weights.
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
         use std::io::Read;
-        const MAX_BYTES: u64 = (EXTRA_INPUTS * HALF
-            + (PSQ_INPUTS * HALF + HALF) * 3
-            + LAYER_STACKS * (FC0_OUTPUTS * HALF + FC1_OUTPUTS * FC1_INPUTS + 512)
+        const MAX_BYTES: u64 = ((EXTRA_INPUTS + PSQ_INPUTS) * HALF
+            + 2 * HALF
+            + RAW_STACKS * (FC0_OUTPUTS * HALF + FC1_OUTPUTS * FC1_INPUTS + 512)
+            + 2 * RAW_STACKS
             + 8192) as u64;
         let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
         if file.metadata().map_err(|error| error.to_string())?.len() > MAX_BYTES {
-            return Err("network file is too large for SFNNv17".to_owned());
+            return Err("network file is too large for SFNNv20".to_owned());
         }
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err("network file is too large for SFNNv17".to_owned());
+            return Err("network file is too large for SFNNv20".to_owned());
         }
         Self::parse(&bytes).map_err(str::to_owned)
     }
 
-    /// Reads the file format of the development build, Stockfish 19's without the
-    /// piece-square output: a version, a hash and a description, then the feature
-    /// transformer and eight layer stacks, each behind its own hash.
+    /// Reads the file format of the development build: a version, a hash and a
+    /// description, the table mapping each layer-stack key to a stored stack, then the
+    /// feature transformer and the stored layer stacks, each behind its own hash.
     pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         let mut reader = Reader { bytes };
         if reader.u32()? != VERSION {
             return Err("unsupported network version");
         }
         if reader.u32()? != NETWORK_HASH {
-            return Err("unsupported network architecture (expected SFNNv17)");
+            return Err("unsupported network architecture (expected SFNNv20)");
         }
         let description = reader.u32()? as usize;
         if description > 4096 {
             return Err("network description is too long");
         }
         reader.take(description)?;
+        if reader.u32()? != STACK_TABLE_HASH || reader.u32()? != RAW_STACKS as u32 {
+            return Err("unsupported network layer-stack table");
+        }
+        let stored = reader.u32()? as usize;
+        if stored == 0 || stored > RAW_STACKS {
+            return Err("network has an invalid number of layer stacks");
+        }
+        let mut fallback = [0_u16; RAW_STACKS];
+        for slot in &mut fallback {
+            *slot = reader.u16()?;
+            if usize::from(*slot) >= RAW_STACKS {
+                return Err("network layer-stack table is invalid");
+            }
+        }
+        // Keys that fall back to themselves own a stored stack, in order; every other key
+        // falls back to one of those.
+        let mut stack_index = [0_u16; RAW_STACKS];
+        let mut count = 0;
+        for (key, &target) in fallback.iter().enumerate() {
+            if usize::from(target) == key {
+                stack_index[key] = count;
+                count += 1;
+            }
+        }
+        if usize::from(count) != stored {
+            return Err("network layer-stack table is invalid");
+        }
+        for key in 0..RAW_STACKS {
+            let target = usize::from(fallback[key]);
+            if usize::from(fallback[target]) != target {
+                return Err("network layer-stack table is invalid");
+            }
+            stack_index[key] = stack_index[target];
+        }
         if reader.u32()? != TRANSFORMER_HASH {
             return Err("unsupported network feature transformer");
         }
-        let feature_bias = reader.leb128(HALF)?;
+        let feature_bias = reader.i16s(HALF)?;
         let threat_weights = reader.i8s(THREAT_INPUTS * HALF)?;
         let pair_weights = reader.i8s(PAIR_INPUTS * HALF)?;
-        let feature_weights = reader.leb128(PSQ_INPUTS * HALF)?;
-        let mut stacks = Vec::with_capacity(LAYER_STACKS);
-        for _ in 0..LAYER_STACKS {
+        let feature_weights = reader.i8s(PSQ_INPUTS * HALF)?;
+        let mut stacks = Vec::with_capacity(stored);
+        for _ in 0..stored {
             if reader.u32()? != STACK_HASH {
                 return Err("unsupported network layer stack");
             }
@@ -1066,19 +1145,20 @@ impl Network {
             feature_weights,
             extra_weights,
             stacks: stacks.into_boxed_slice(),
+            stack_index,
         })
     }
 
-    fn row(&self, feature: usize) -> &[i16; HALF] {
+    fn row(&self, feature: usize) -> &[i8; HALF] {
         self.feature_weights[feature * HALF..(feature + 1) * HALF]
             .try_into()
             .expect("row width")
     }
 
-    /// Adds (`sign` 1) or removes (`sign` -1) one piece-square feature in place.
-    fn toggle(&self, values: &mut [i16; HALF], feature: usize, sign: i16) {
+    /// Adds one piece-square feature in place.
+    fn add_row(&self, values: &mut [i16; HALF], feature: usize) {
         for (value, &weight) in values.iter_mut().zip(self.row(feature)) {
-            *value = value.wrapping_add(sign.wrapping_mul(weight));
+            *value = value.wrapping_add(i16::from(weight));
         }
     }
 
@@ -1098,11 +1178,12 @@ impl Network {
     pub fn refresh(&self, position: &Position, perspective: Color, values: &mut [i16; HALF]) {
         values.copy_from_slice(&self.feature_bias);
         let king = position.king(perspective);
+        let block = Heavy::of(position).block(perspective);
         for color in [Color::White, Color::Black] {
             for kind in PIECE_KINDS {
                 for square in position.pieces(color, kind) {
-                    let feature = feature(perspective, king, Piece { color, kind }, square);
-                    self.toggle(values, feature, 1);
+                    let feature = feature(perspective, king, block, Piece { color, kind }, square);
+                    self.add_row(values, feature);
                 }
             }
         }
@@ -1116,7 +1197,7 @@ impl Network {
         entry: &mut CacheEntry,
         position: &Position,
         perspective: Color,
-        king: Square,
+        (king, block): (Square, usize),
     ) {
         let mut removed = List::<32>::new();
         let mut added = List::<32>::new();
@@ -1126,10 +1207,10 @@ impl Network {
                 let before = entry.pieces[color.index()][index];
                 let piece = Piece { color, kind };
                 for square in before & !now {
-                    removed.push(feature(perspective, king, piece, square) as u32);
+                    removed.push(feature(perspective, king, block, piece, square) as u32);
                 }
                 for square in now & !before {
-                    added.push(feature(perspective, king, piece, square) as u32);
+                    added.push(feature(perspective, king, block, piece, square) as u32);
                 }
                 entry.pieces[color.index()][index] = now;
             }
@@ -1155,8 +1236,9 @@ impl Network {
         cache: &mut RefreshCache,
     ) {
         let king = position.king(perspective);
-        let entry = &mut cache.entries[perspective.index() * 64 + king.index()];
-        self.sync_entry(entry, position, perspective, king);
+        let block = Heavy::of(position).block(perspective);
+        let entry = &mut cache.entries[RefreshCache::slot(perspective, block, king)];
+        self.sync_entry(entry, position, perspective, (king, block));
         *values = entry.values;
         self.add_extras(position, perspective, values);
     }
@@ -1177,8 +1259,8 @@ impl Network {
         cache: &mut RefreshCache,
         changes: &mut Changes,
     ) -> bool {
-        let side = perspective.index();
         let new_king = after.king(perspective);
+        let block = Heavy::of(after).block(perspective);
         let Some((_, old_king, _)) = dirty.king().filter(|&(color, _, _)| color == perspective)
         else {
             return false;
@@ -1202,11 +1284,11 @@ impl Network {
             *board = *board ^ square.bit();
         }
         // Bring the new square's entry to the current pieces.
-        let new_entry = &mut cache.entries[side * 64 + new_king.index()];
-        self.sync_entry(new_entry, after, perspective, new_king);
+        let new_entry = &mut cache.entries[RefreshCache::slot(perspective, block, new_king)];
+        self.sync_entry(new_entry, after, perspective, (new_king, block));
         let new_values = new_entry.values;
         // What the old square's entry lacks of, or has beyond, the previous pieces.
-        let old_entry = &cache.entries[side * 64 + old_king.index()];
+        let old_entry = &cache.entries[RefreshCache::slot(perspective, block, old_king)];
         let mut old_removed = List::<32>::new();
         let mut old_added = List::<32>::new();
         for color in [Color::White, Color::Black] {
@@ -1215,10 +1297,10 @@ impl Network {
                 let wanted = previous[color.index()][index];
                 let piece = Piece { color, kind };
                 for square in cached & !wanted {
-                    old_removed.push(feature(perspective, old_king, piece, square) as u32);
+                    old_removed.push(feature(perspective, old_king, block, piece, square) as u32);
                 }
                 for square in wanted & !cached {
-                    old_added.push(feature(perspective, old_king, piece, square) as u32);
+                    old_added.push(feature(perspective, old_king, block, piece, square) as u32);
                 }
             }
         }
@@ -1231,7 +1313,13 @@ impl Network {
                 .wrapping_add(new_values[index])
                 .wrapping_sub(old_entry.values[index]);
         }
-        changes.fill(dirty, perspective, new_king, false, &self.extra_weights);
+        changes.fill(
+            dirty,
+            perspective,
+            (new_king, block),
+            false,
+            &self.extra_weights,
+        );
         if changes.overflowed() {
             return false;
         }
@@ -1279,7 +1367,6 @@ impl Network {
     /// Network output for the side to move of `position`, whose accumulator is given.
     pub fn evaluate(&self, accumulator: &Accumulator, position: &Position) -> Output {
         let side = position.side_to_move();
-        let bucket = (position.occupied().count() as usize - 1) / 4;
         let (us, them) = (side.index(), side.other().index());
         // Each perspective's two halves are clipped to 0 to 255 and multiplied pairwise.
         let mut input = [0_u8; HALF];
@@ -1293,7 +1380,7 @@ impl Network {
                     .expect("half width"),
             );
         }
-        let stack = &self.stacks[bucket];
+        let stack = &self.stacks[usize::from(self.stack_index[layer_stack(position)])];
         let fc0 = first_layer(&input, &stack.fc0_weights);
         let fc0: [i32; FC0_OUTPUTS] = std::array::from_fn(|row| stack.fc0_bias[row] + fc0[row]);
         // Every layer's outputs go on both squared and clipped, and the last layer reads
@@ -1310,11 +1397,10 @@ impl Network {
                 .map(|(&input, &weight)| i32::from(input) * i32::from(weight))
                 .sum::<i32>();
         let forward = fc2 + fc0[FC0_OUTPUTS - 2] - fc0[FC0_OUTPUTS - 1];
-        // 1.0 in the output is 128 << 6 twice over, and becomes 600 * 16.
-        let positional = i64::from(forward) * (600 * i64::from(OUTPUT_SCALE))
-            / (128 * (1 << WEIGHT_SCALE_BITS) * 2);
+        // 1.0 in the output is 128 << 6 twice over, and becomes 600.
+        let positional = i64::from(forward) * 600 / (128 * (1 << WEIGHT_SCALE_BITS) * 2);
         Output {
-            positional: positional as i32 / OUTPUT_SCALE,
+            positional: positional as i32,
         }
     }
 
@@ -1375,7 +1461,7 @@ fn update_values(
 
 /// The weight tables and the features an update removes and adds.
 struct Rows<'a> {
-    weights: &'a [i16],
+    weights: &'a [i8],
     extra: &'a [i8],
     sub: &'a [u32],
     add: &'a [u32],
@@ -1384,7 +1470,7 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    fn row(&self, feature: u32, start: usize, len: usize) -> &[i16] {
+    fn row(&self, feature: u32, start: usize, len: usize) -> &[i8] {
         &self.weights[feature as usize * HALF + start..][..len]
     }
 
@@ -1400,12 +1486,12 @@ fn update_plain<const TILE: usize>(values: &mut [i16; HALF], parent: &[i16; HALF
         let mut tile: [i16; TILE] = parent[range.clone()].try_into().expect("tile width");
         for &feature in rows.sub {
             for (value, &weight) in tile.iter_mut().zip(rows.row(feature, start, TILE)) {
-                *value = value.wrapping_sub(weight);
+                *value = value.wrapping_sub(i16::from(weight));
             }
         }
         for &feature in rows.add {
             for (value, &weight) in tile.iter_mut().zip(rows.row(feature, start, TILE)) {
-                *value = value.wrapping_add(weight);
+                *value = value.wrapping_add(i16::from(weight));
             }
         }
         for &feature in rows.sub_extra {
@@ -1638,7 +1724,7 @@ mod simd {
     }
 
     /// Sixteen registers of eight lanes hold a 128-lane tile while every row is applied;
-    /// byte rows are widened as they are added.
+    /// the byte rows are widened as they are added.
     #[cfg(target_arch = "aarch64")]
     pub unsafe fn update_neon(values: &mut [i16; HALF], parent: &[i16; HALF], rows: &Rows) {
         use std::arch::aarch64::*;
@@ -1646,28 +1732,32 @@ mod simd {
         for start in (0..HALF).step_by(LANES) {
             let mut tile: [int16x8_t; LANES / 8] =
                 std::array::from_fn(|index| vld1q_s16(parent.as_ptr().add(start + index * 8)));
-            for &feature in rows.sub {
-                let row = rows.row(feature, start, LANES).as_ptr();
-                for (index, lanes) in tile.iter_mut().enumerate() {
-                    *lanes = vsubq_s16(*lanes, vld1q_s16(row.add(index * 8)));
-                }
-            }
-            for &feature in rows.add {
-                let row = rows.row(feature, start, LANES).as_ptr();
-                for (index, lanes) in tile.iter_mut().enumerate() {
-                    *lanes = vaddq_s16(*lanes, vld1q_s16(row.add(index * 8)));
-                }
-            }
-            for &feature in rows.sub_extra {
-                let row = rows.extra_row(feature, start, LANES).as_ptr();
+            let sub = rows
+                .sub
+                .iter()
+                .map(|&feature| rows.row(feature, start, LANES));
+            let sub_extra = rows
+                .sub_extra
+                .iter()
+                .map(|&feature| rows.extra_row(feature, start, LANES));
+            for row in sub.chain(sub_extra) {
+                let row = row.as_ptr();
                 for (index, pair) in tile.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let bytes = vld1q_s8(row.add(index * 16));
                     pair[0] = vsubw_s8(pair[0], vget_low_s8(bytes));
                     pair[1] = vsubw_high_s8(pair[1], bytes);
                 }
             }
-            for &feature in rows.add_extra {
-                let row = rows.extra_row(feature, start, LANES).as_ptr();
+            let add = rows
+                .add
+                .iter()
+                .map(|&feature| rows.row(feature, start, LANES));
+            let add_extra = rows
+                .add_extra
+                .iter()
+                .map(|&feature| rows.extra_row(feature, start, LANES));
+            for row in add.chain(add_extra) {
+                let row = row.as_ptr();
                 for (index, pair) in tile.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let bytes = vld1q_s8(row.add(index * 16));
                     pair[0] = vaddw_s8(pair[0], vget_low_s8(bytes));
@@ -1924,7 +2014,13 @@ mod simd {
 /// rank and its distance from the nearer edge file; the board is mirrored so that the
 /// king stands on files e to h and rotated for Black. Pieces count as the perspective's
 /// own or the enemy's, and both kings share one kind.
-pub fn feature(perspective: Color, king: Square, piece: Piece, square: Square) -> usize {
+pub fn feature(
+    perspective: Color,
+    king: Square,
+    block: usize,
+    piece: Piece,
+    square: Square,
+) -> usize {
     let (file, rank) = (king.index() % 8, king.index() / 8);
     let (rank_flip, relative_rank) = if perspective == Color::White {
         (0, rank)
@@ -1938,7 +2034,41 @@ pub fn feature(perspective: Color, king: Square, piece: Piece, square: Square) -
     } else {
         piece.kind.index() * 128 + 64 * usize::from(piece.color != perspective)
     };
-    (square.index() ^ rank_flip ^ file_flip) + kind + PIECE_SQUARES * bucket
+    block * PSQ_BLOCK + (square.index() ^ rank_flip ^ file_flip) + kind + PIECE_SQUARES * bucket
+}
+
+/// The development build's layer-stack key: the piece-count band, which sides have a
+/// queen, whether pawns stand on both halves of the board, one or none, and whether
+/// either side has two pieces other than pawns and the king.
+fn layer_stack(position: &Position) -> usize {
+    const QUEEN_SIDE: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+    let us = position.side_to_move();
+    let band = (position.occupied().count() as usize - 1) / 4;
+    let has_queen = |color| position.pieces(color, PieceType::Queen) != Bitboard::EMPTY;
+    let queens = 2 * usize::from(has_queen(us)) + usize::from(has_queen(us.other()));
+    let pawns = (position.pieces(Color::White, PieceType::Pawn)
+        | position.pieces(Color::Black, PieceType::Pawn))
+    .0;
+    let layout = if pawns == 0 {
+        2
+    } else if pawns & QUEEN_SIDE != 0 && pawns & !QUEEN_SIDE != 0 {
+        0
+    } else {
+        1
+    };
+    let officers = |color| {
+        [
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Queen,
+        ]
+        .iter()
+        .map(|&kind| position.pieces(color, kind).count())
+        .sum::<u32>()
+    };
+    let many = officers(Color::White).max(officers(Color::Black)) >= 2;
+    ((band * 4 + queens) * 3 + layout) * 2 + usize::from(many)
 }
 
 #[cfg(test)]
@@ -2043,24 +2173,6 @@ mod tests {
         stack.set_network(shared_network());
         stack.reset(&position);
         assert!(stack.current(&position).values == before.values);
-    }
-
-    #[test]
-    fn compressed_weights_reject_overflow_and_extra_values() {
-        let read = |values: &[u8], count| {
-            let mut bytes = b"COMPRESSED_LEB128".to_vec();
-            bytes.extend((values.len() as u32).to_le_bytes());
-            bytes.extend(values);
-            Reader { bytes: &bytes }.leb128(count)
-        };
-        assert_eq!(
-            &*read(&[0, 0x7f, 0xff, 0xff, 1], 3).unwrap(),
-            &[0, -1, 32767]
-        );
-        assert!(read(&[0x80, 0x80, 2], 1).is_err());
-        assert!(read(&[0x80, 0x80, 0x80], 1).is_err());
-        assert!(read(&[0, 0], 1).is_err());
-        assert!(read(&[0x80], 1).is_err());
     }
 
     #[test]

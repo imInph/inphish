@@ -20,7 +20,7 @@ On macOS, a downloaded binary may need `xattr -d com.apple.quarantine inphish` b
 ![Search, evaluation, endgames, parallel search, Chess960 and UCI features](docs/images/features.jpg)
 
 - **Search:** since 6.0.0, a port of Stockfish 19's search (GPL-3.0) onto inphish's own board and move generator: principal variation search with iterative deepening and aspiration windows, razoring, reverse futility, null-move pruning with verification, ProbCut, singular and multi-cut extensions, late move reductions and pruning, futility, history and static-exchange pruning, a staged move picker over butterfly, capture, continuation, pawn and low-ply histories, evaluation correction histories, quiescence search, Stockfish's time management and Lazy SMP thread voting.
-- **Evaluation:** since 7.0.0, Stockfish development build `49ea5ded`'s SFNNv17 network `nn-252f33942263` (piece-square, threat and pawn-pair inputs, 1024x2 with eight layer stacks, GPL-3.0), bundled in the binary and run by inphish's own inference code, which matches the reference exactly on 2,253 positions. SFNNv17 removes the separate piece-square output and uses the development build's evaluation formula. The network is Stockfish's, not one trained by inphish. `EvalFile` can load other networks with the same architecture; empty or `<empty>` restores the bundled one. A failed load keeps the previous network. 5.x and 6.x used Stockfish 19's `nn-1a298aa575a0`, 4.x Stockfish 15.1's `nn-ad9b42354671`, and 3.x Stockfish 13's `nn-62ef826d1a6d`.
+- **Evaluation:** Stockfish development build `dev-20261213-84eda064`'s SFNNv20 network `nn-f12a5c2e781c` (K32H3 piece-square, threat and pawn-pair inputs, 1024x2 with 92 layer stacks chosen from 192 keys, GPL-3.0), bundled in the binary and run by inphish's own inference code, which matches the reference exactly on 2,259 positions, with the development build's evaluation formula. 7.0.0 used the development build `49ea5ded`'s SFNNv17 network `nn-252f33942263`. The network is Stockfish's, not one trained by inphish. `EvalFile` can load other networks with the same architecture; empty or `<empty>` restores the bundled one. A failed load keeps the previous network. 5.x and 6.x used Stockfish 19's `nn-1a298aa575a0`, 4.x Stockfish 15.1's `nn-ad9b42354671`, and 3.x Stockfish 13's `nn-62ef826d1a6d`.
 - **Opening book:** since 5.0.0, a bundled Polyglot book of 6.4 million entries built from Lichess games between players rated 2000 and above (CC0), covering up to the first 40 plies. It is off by default; `OwnBook` turns it on, and `BookFile` loads any Polyglot book instead. With the network, the book brings the local binary to about 203 MB; building without the book reduces it to about 100 MB and still supports external `BookFile` books. How it was built is recorded in [`crates/inphzugzwang-book/book/README.md`](crates/inphzugzwang-book/book/README.md).
 - **Endgames:** Syzygy WDL and DTZ probing. The tables are not included; download them separately, for example the 3-5 piece set of about 1 GB.
 - **Chess960:** with `UCI_Chess960` on, the engine accepts X-FEN and Shredder-FEN castling rights and reads and writes castling as the king capturing its own rook. Standard chess is the default.
@@ -45,7 +45,7 @@ On macOS, a downloaded binary may need `xattr -d com.apple.quarantine inphish` b
 | `Contempt` | 0 | Centipawns by which a draw counts as worse than even for the engine, -100 to 100; off in analysis mode and with `UCI_LimitStrength` |
 | `UCI_AnalyseMode` | false | Scores draws as even, for analysis |
 | `Ponder` | false | Enables predicted replies and thinking during the opponent's turn |
-| `EvalFile` | empty | Compatible SFNNv17 weights; empty or `<empty>` restores the bundled network |
+| `EvalFile` | empty | Compatible SFNNv20 weights; empty or `<empty>` restores the bundled network |
 | `UCI_ShowWDL` | false | Adds WDL estimates fitted to the bundled network at 1+0.01; approximate and not calibrated for external networks |
 | `UCI_Chess960` | false | Chess960 castling and FEN handling |
 | `SyzygyPath` | empty | One or more table directories, separated by `:` (`;` on Windows) |
@@ -166,7 +166,7 @@ target/release/inphish bench
 target/release/inphish perft 4 --fen "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
 ```
 
-`perft` counts leaf positions, `divide` prints counts by root move, `d` prints the board and position state, `eval` prints the hand-written evaluation, which play no longer uses since 4.0.0, and `bench` searches 50 fixed positions at depth 13 (`bench N` for another depth). The command-line FEN must be quoted as one argument. The bench signature is `1525540` nodes.
+`perft` counts leaf positions, `divide` prints counts by root move, `d` prints the board and position state, `eval` prints the hand-written evaluation, which play no longer uses since 4.0.0, and `bench` searches 50 fixed positions at depth 13 (`bench N` for another depth). The command-line FEN must be quoted as one argument. The bench signature is `1427151` nodes.
 
 </details>
 
@@ -180,7 +180,7 @@ inphish has no evaluation network, search tuning or opening book statistics of i
 
 ## Acknowledgements
 
-The Chess Programming Wiki documents most of the techniques used here. The piece-square tables are Ronald Friederich's PeSTO tables as published on the wiki. The SFNNv17 evaluation network `nn-252f33942263` and its architecture, like the previous `nn-1a298aa575a0` network, the `nn-ad9b42354671` network of 4.x and the `nn-62ef826d1a6d` HalfKP network of 3.x, come from the [Stockfish](https://github.com/official-stockfish/Stockfish) project and its contributors, and are distributed under the GPL-3.0. The search since 6.0.0 is a port of Stockfish 19's search, move ordering, histories, transposition-table rules, time management and thread voting, also GPL-3.0. The Syzygy probing code is ported from Stockfish 13's `tbprobe`, itself based on Ronald de Man's Syzygy tablebase code.
+The Chess Programming Wiki documents most of the techniques used here. The piece-square tables are Ronald Friederich's PeSTO tables as published on the wiki. The SFNNv20 evaluation network `nn-f12a5c2e781c` and its architecture, like the previous `nn-252f33942263` and `nn-1a298aa575a0` networks, the `nn-ad9b42354671` network of 4.x and the `nn-62ef826d1a6d` HalfKP network of 3.x, come from the [Stockfish](https://github.com/official-stockfish/Stockfish) project and its contributors, and are distributed under the GPL-3.0. The search since 6.0.0 is a port of Stockfish 19's search, move ordering, histories, transposition-table rules, time management and thread voting, also GPL-3.0. The Syzygy probing code is ported from Stockfish 13's `tbprobe`, itself based on Ronald de Man's Syzygy tablebase code.
 
 ## License
 
