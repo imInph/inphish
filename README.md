@@ -66,9 +66,11 @@ The large steps are the preview to 0.1.0, which added the tapered evaluation and
 
 Version 7.0.0 keeps 6.2.0's search and adds SFNNv17, pondering, external networks, optional book builds and updated calibration. Revision `d50ec0f` scored **21/40 against 6.2.0** (6 wins, 4 losses, 30 draws), **10.5/20 against full-strength Stockfish 19**, **20/20 in Chess960 against Stockfish at 2800**, **13.5/20 against Mai v3**, and **20/20 against Morstilia 7.0.0**, all at 1+0.01, Hash 16, one thread and books off. All games ended normally. These are small regression checks; no strength gain or new ladder Elo is claimed. `UCI_Elo` was checked at matching settings against Stockfish and its middle and top budgets adjusted; it remains approximate. The fixed WDL model improved log loss on 80 new peer games from 0.554 to 0.339, without refitting.
 
-![Match results against Stockfish 19, Mai v3 and Morstilia 7.0.0](docs/images/results.jpg)
+Version 8.0.0 keeps 7.0.0's search and moves to the SFNNv20 network of Stockfish's development build `dev-20261213-84eda064`, with more of the network on AVX2 and VNNI on x86-64 and 2 MiB pages for the hash table on Linux. The new network scored **18.5/40 against the previous one** (1 win, 4 losses, 35 draws). Revision `1dbc48d` scored **10.5/20 against full-strength Stockfish 19** (3 wins, 2 losses, 15 draws, as 7.0.0 did), **20/20 in Chess960 against Stockfish at 2800**, **12/20 against Mai v3** (4 wins, no losses, 16 draws; 7.0.0: 13.5), and **20/20 against Morstilia 7.0.0**, all at 1+0.01, Hash 16, one thread and books off. All games ended normally. These are small regression checks; no strength gain or new ladder Elo is claimed. The `UCI_Elo` budgets were not rechecked with the new network. The WDL model was not refitted: on the 40 new games against full-strength Stockfish and Mai v3, a fit to 32 of them did worse on the other 8 than the existing model (log loss 0.399 against 0.354).
 
-At 1+0.01 MaiEngine and Mai V2 lose many games on time, so their results say little about playing strength; inphish lost no game on time. 6.1.0 also scored 20 of 20 against Morstilia V6, MaiEngine and Mai V2. 6.2.0 and 7.0.0 were checked against Stockfish 19, Mai v3 and the Morstilia 7.0.0 release only.
+![Match results of 8.0.0 against Stockfish 19, Mai v3 and Morstilia 7.0.0](docs/images/results.jpg)
+
+At 1+0.01 MaiEngine and Mai V2 lose many games on time, so their results say little about playing strength; inphish lost no game on time. 6.1.0 also scored 20 of 20 against Morstilia V6, MaiEngine and Mai V2. 6.2.0, 7.0.0 and 8.0.0 were checked against Stockfish 19, Mai v3 and the Morstilia 7.0.0 release only.
 
 <details>
 <summary>7.0.0 pre-release history</summary>
@@ -113,6 +115,7 @@ Compare versions within one column only. Match scores are wins / losses / draws 
 | [inphish v6.1.0](https://github.com/imInph/inphish/releases/tag/v6.1.0) | past 3190 (8) | | 20 / 0 / 0 | 20 / 0 / 0 (4) | 20 / 0 / 0 | 20 / 0 / 0 (6) | 10 / 0 / 10 (7) | |
 | [inphish v6.2.0](https://github.com/imInph/inphish/releases/tag/v6.2.0) | not placed (9) | | | | | | 8 / 1 / 11 (7) | 20 / 0 / 0 (10) |
 | [inphish v7.0.0](https://github.com/imInph/inphish/releases/tag/v7.0.0) | not placed (11) | | | | | | 9 / 2 / 9 (7) | 20 / 0 / 0 (10) |
+| [inphish v8.0.0](https://github.com/imInph/inphish/releases/tag/v8.0.0) | not placed (12) | | | | | | 4 / 0 / 16 (7) | 20 / 0 / 0 (10) |
 
 1. At 1+0.01 the preview's clock handling played 47% of its moves instantly without searching, so this measures that bug rather than the engine.
 2. At 10+0.1, on a build of the preview's era rather than the tagged revision.
@@ -125,6 +128,7 @@ Compare versions within one column only. Match scores are wins / losses / draws 
 9. Not played on the ladder, whose top rung, 3190, 6.1.0 had already won 20 to 0. It scored 20.5 of 40 against 6.1.0 and 8.5 of 20 against Stockfish 19 at full strength.
 10. The published Morstilia 7.0.0 release (macOS arm64 asset) with its opening book off. All games ended in checkmate.
 11. No unrestricted-strength ladder match was run. The limited-strength checks calibrate its settings, not its full-strength rating.
+12. No ladder match was run. It scored 10.5 of 20 against Stockfish 19 at full strength, as 7.0.0 did.
 
 </details>
 

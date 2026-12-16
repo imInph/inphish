@@ -357,3 +357,36 @@ Evidence labels (PGNs and logs are kept outside the repository):
 - `20261004-150229-d50ec0f-vs-Morstilia-7-v7release-1_0.01`
 
 The pre-release feature candidate and engine revision `d50ec0f` passed local checks; documentation-and-figure candidate `2567511` passed CI on Linux, Windows and macOS. The release preparation that follows changes documentation only, with identical engine code.
+
+
+## 8.0: Sea Change
+
+8.0 moves to the SFNNv20 network `nn-f12a5c2e781c` and the evaluation formula of Stockfish development build `dev-20261213-84eda064`, which drops optimism from the search; otherwise the search is 7.0's. Bench signature: `1427151`. Bundled and external loading match the 2,259 reference positions exactly. The x86-64 AVX2 and VNNI code and Linux huge pages, added before the network change, leave the bench signature unchanged.
+
+A 40-game check of the new network against the previous one, at 1+0.01, Hash 16 MiB, one thread, ten balanced openings with colours swapped, scored 18.5/40 (1 W / 4 L / 35 D), all games ending normally.
+
+Local formatting, strict linting and the release test suite pass on `1dbc48d`, with and without the bundled book, as do the WDL fitting tool's tests, full perft, all 960 Chess960 starting positions and a UCI smoke test. The Syzygy reference test was not run, as no local tables were available. CI passed on Linux, Windows and macOS for `1dbc48d`. The release preparation that follows changes the version, documentation and figures only, with identical engine code.
+
+### WDL validation
+
+The release games against full-strength Stockfish and Mai v3 give 529 sparse evaluations from 40 games at stride 4. Holding out whole opening groups as before, a training-only fit (A = 252, B = 74, 32 games) raised log loss on the 8 held-out games from 0.354 to 0.399 against the existing A = 152, B = 48. Over all 40 games the existing model's log loss is 0.357, against 0.462 for the original A = 714, B = 290. No refit was made. WDL remains approximate, fitted to 7.0's network at 1+0.01, and not calibrated for arbitrary `EvalFile` weights.
+
+### Release comparisons
+
+Revision `1dbc48d`, 1+0.01, Hash 16 MiB, one thread, books off, concurrency 2, balanced paired openings (the Chess960 opening set for that match). Each batch contained 20 games.
+
+| Opponent | Games | Wins | Losses | Draws | Points |
+|---|---|---|---|---|---|
+| Stockfish 19, full strength | 20 | 3 | 2 | 15 | 10.5 |
+| Stockfish 19, UCI_Elo 2800, Chess960 | 20 | 20 | 0 | 0 | 20 |
+| Mai v3, network by path, Hash 16 | 20 | 4 | 0 | 16 | 12 |
+| Morstilia 7.0.0, BookEnabled=false | 20 | 20 | 0 | 0 | 20 |
+
+All 80 release games ended normally, with no crashes, illegal moves or time forfeits. Both Chess960 and Morstilia matches ended entirely in checkmate. The engine reports version 7.0.0 in these games because the version bump follows them. These are small regression comparisons, not measured Elo gains. `UCI_Elo` budgets were not rechecked with the new network, and no ladder rating is claimed.
+
+Evidence labels (PGNs are kept outside the repository):
+
+- `20261216-225450-1dbc48d-vs-SF19-full-v8release-1_0.01`
+- `20261216-225539-1dbc48d-vs-SF19-960-elo2800-v8release-1_0.01`
+- `20261216-225624-1dbc48d-vs-MaiV3-h16-v8release-1_0.01`
+- `20261216-225712-1dbc48d-vs-Morstilia-7-v8release-1_0.01`
