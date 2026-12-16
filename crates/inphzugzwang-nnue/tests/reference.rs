@@ -35,16 +35,29 @@ fn check_reference(network: &Network) {
     assert!(count > 2000);
 }
 
+/// The bundled network's bytes, joined from the two parts it is kept in.
+fn bundled_bytes() -> Vec<u8> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("net");
+    (0..2)
+        .flat_map(|part| {
+            std::fs::read(dir.join(format!("nn-f12a5c2e781c.nnue.part{part}"))).unwrap()
+        })
+        .collect()
+}
+
 #[test]
 fn external_network_matches_reference() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("net/nn-252f33942263.nnue");
-    let network = Network::load(path).unwrap();
-    check_reference(&network);
+    let path = std::env::temp_dir().join(format!("inphish reference {}.nnue", std::process::id()));
+    std::fs::write(&path, bundled_bytes()).unwrap();
+    let network = Network::load(&path);
+    std::fs::remove_file(&path).unwrap();
+    check_reference(&network.unwrap());
 }
 
 #[test]
 fn rejects_damaged_files() {
-    let bytes = include_bytes!("../net/nn-252f33942263.nnue");
+    let bytes = bundled_bytes();
+    assert!(Network::parse(&bytes).is_ok());
     assert!(Network::parse(&bytes[..bytes.len() - 1]).is_err());
     let mut longer = bytes.to_vec();
     longer.push(0);
@@ -54,13 +67,22 @@ fn rejects_damaged_files() {
     assert!(Network::parse(&version).is_err());
     version[0] ^= 1;
     let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
-    let transformer = 12 + word(8);
-    let bias = transformer + 4;
-    let psq = bias + 21 + word(bias + 17) + (59_808 + 4560) * 1024;
-    let stack = psq + 21 + word(psq + 17);
-    for offset in [4, transformer, stack] {
+    let table = 12 + word(8);
+    let transformer = table + 12 + 192 * 2;
+    let stack = transformer + 4 + 1024 * 2 + (59_808 + 4560 + 3 * 22_528) * 1024;
+    // The network, table and transformer hashes, the raw stack count, the stored count,
+    // a fallback entry and the first stack's hash.
+    for offset in [
+        4,
+        table,
+        table + 4,
+        table + 8,
+        table + 14,
+        transformer,
+        stack,
+    ] {
         version[offset] ^= 1;
-        assert!(Network::parse(&version).is_err(), "hash at {offset}");
+        assert!(Network::parse(&version).is_err(), "byte at {offset}");
         version[offset] ^= 1;
     }
 }

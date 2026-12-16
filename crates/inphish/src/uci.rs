@@ -458,9 +458,9 @@ impl Engine {
                     self.network = network;
                     self.clear_hash();
                     if path.is_empty() || path == "<empty>" {
-                        "info string using bundled SFNNv17 network".to_owned()
+                        "info string using bundled SFNNv20 network".to_owned()
                     } else {
-                        format!("info string loaded SFNNv17 network {path}")
+                        format!("info string loaded SFNNv20 network {path}")
                     }
                 }
                 Err(error) => {
